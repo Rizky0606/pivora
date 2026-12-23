@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+}
+
+/* Dark editor UI in both system modes: a rigging/animation tool reads best
+   on graphite, and the checkerboard stage needs consistent contrast. */
+:root {
+  color-scheme: dark;
+  --bg: #14161a;
+  --surface: #1f2228;
+  --surface-2: #262b33;
+  --stage: #17191d;
+  --text: #e8eaed;
+  --dim: #9aa3ad;
+  --border: #333a44;
+  --accent: #f5b83d;
+  --on-accent: #231a02;
+  --teal: #2dd4bf;
+  --coral: #fb7185;
+  --radius: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14161a;
+    --surface: #1f2228;
+    --text: #e8eaed;
+    --dim: #9aa3ad;
+    --border: #333a44;
+    --accent: #f5b83d;
+    --on-accent: #231a02;
+  }
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+  input[type="number"] {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+}
+
+.checkerboard {
+  background-color: #2a2e35;
+  background-image:
+    linear-gradient(45deg, #22262d 25%, transparent 25%),
+    linear-gradient(-45deg, #22262d 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #22262d 75%),
+    linear-gradient(-45deg, transparent 75%, #22262d 75%);
+  background-size: 24px 24px;
+  background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+}
+
+/* Safe-area padding for notched phones (replaces the tailwindcss-safe-area
+   plugin with two plain utilities). */
+@utility pt-safe {
+  padding-top: max(0.5rem, env(safe-area-inset-top, 0px));
+}
+
+@utility pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+body {
+  background-color: var(--bg);
+}
