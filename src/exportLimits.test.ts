@@ -10,6 +10,7 @@ import {
   createExportArchiveLayout,
   validateExportArchiveLayout,
   validateExportFrameCount,
+  validateMotionExport,
   validateRenderedFrameDimensions,
   validateSpritesheetDimensions,
 } from "./exportLimits";
@@ -32,6 +33,15 @@ describe("export preflight limits", () => {
     for (const [width, height] of [[0, 1], [1, -1], [1.1, 1], [Number.MAX_SAFE_INTEGER + 1, 1]] as const) {
       expect(() => validateRenderedFrameDimensions(width, height)).toThrow(/frame/i);
     }
+  });
+
+  it("rejects oversized animation exports without reducing scale or frame count", () => {
+    expect(validateMotionExport("gif", 2048, 1, 1200).maxBytes).toBe(64 * 2 ** 20);
+    expect(() => validateMotionExport("gif", 2049, 1, 1)).toThrow(/GIF/);
+    expect(() => validateMotionExport("gif", 2000, 2000, 46)).toThrow(/180 juta/);
+    expect(validateMotionExport("webm", 4000, 4000, 62).maxBytes).toBe(128 * 2 ** 20);
+    expect(() => validateMotionExport("webm", 4000, 4000, 63)).toThrow(/1\.000 juta/);
+    expect(() => validateMotionExport("webm", 4097, 1, 1)).toThrow(/WEBM/);
   });
 
   it("bounds final spritesheet dimensions and total pixels", () => {

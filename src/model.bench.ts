@@ -1,5 +1,7 @@
 import { test, type BenchRunOptions } from "vitest";
-import { boneWorldPoses, evaluate, type ProjectDoc, sampleDoc } from "./model";
+import { boneWorldPoses, evaluate } from "./animationEvaluator";
+import type { ProjectDoc } from "./model";
+import { sampleDoc } from "./sampleProjects";
 
 function copy<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;

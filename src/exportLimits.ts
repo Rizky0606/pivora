@@ -6,6 +6,23 @@ export const MAX_EXPORT_ARCHIVE_BYTES = 128 * 1024 * 1024;
 export const MAX_SPRITESHEET_DIMENSION = 8_192;
 export const MAX_SPRITESHEET_PIXEL_COUNT = 32_000_000;
 
+export type MotionFormat = "gif" | "webm";
+
+const MOTION_LIMITS = {
+  gif: { edge: 2_048, totalPixels: 180_000_000, maxBytes: 64 * 2 ** 20 },
+  webm: { edge: 4_096, totalPixels: 1_000_000_000, maxBytes: 128 * 2 ** 20 },
+} as const;
+
+export function validateMotionExport(kind: MotionFormat, width: number, height: number, count: number) {
+  validateExportFrameCount(count);
+  validateRenderedFrameDimensions(width, height);
+  const limit = MOTION_LIMITS[kind];
+  if (Math.max(width, height) > limit.edge || width * height * count > limit.totalPixels) {
+    throw limitError(`${kind.toUpperCase()} dibatasi ${limit.edge.toLocaleString("id-ID")} px per sisi dan ${(limit.totalPixels / 1e6).toLocaleString("id-ID")} juta piksel total; kurangi skala atau rentang frame`);
+  }
+  return limit;
+}
+
 const BYTES_PER_RGBA_PIXEL = 4;
 const ZIP32_MAX_ENTRY_COUNT = 0xfffe;
 const ZIP32_MAX_FILENAME_BYTES = 0xffff;

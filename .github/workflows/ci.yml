@@ -31,3 +31,11 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Install Chromium for browser tests
+        if: matrix.node-version == 24
+        run: npx playwright install --with-deps chromium
+
+      - name: Run browser workflow test
+        if: matrix.node-version == 24
+        run: npm run test:e2e

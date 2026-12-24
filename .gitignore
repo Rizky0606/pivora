@@ -29,3 +29,7 @@ Thumbs.db
 # TypeScript / tooling caches
 *.tsbuildinfo
 .vite/
+
+# Browser test artifacts
+playwright-report/
+test-results/

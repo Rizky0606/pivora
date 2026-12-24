@@ -1,4 +1,8 @@
 import { makeZip, type ZipEntry } from "./zip";
+import { readImageFileDimensions } from "./imageLimits";
+import { parsePcmWav, WAV_MIME } from "./audioMedia";
+import { migrateProjectDoc, parseProjectDoc } from "./projectValidation";
+import type { ProjectDoc } from "./model";
 
 export const PROJECT_ARCHIVE_LIMITS = {
   maxFileBytes: 52 * 1024 * 1024,
@@ -6,7 +10,7 @@ export const PROJECT_ARCHIVE_LIMITS = {
   maxProjectBytes: 8 * 1024 * 1024,
   maxManifestBytes: 1024 * 1024,
   maxAssetBytes: 10 * 1024 * 1024,
-  maxAssets: 100,
+  maxAssets: 1_000,
 } as const;
 
 const FORMAT = "pivora-animproj";
@@ -56,7 +60,7 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function parseDoc(doc: string): { assets: Array<Record<string, unknown>> } {
+function parseDoc(doc: string, allowMigration = false): ProjectDoc {
   let parsed: unknown;
   try { parsed = JSON.parse(doc); } catch { return invalid("dokumen project.json bukan JSON yang valid."); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid("dokumen project.json harus berupa objek.");
@@ -71,38 +75,91 @@ function parseDoc(doc: string): { assets: Array<Record<string, unknown>> } {
     if (asset.kind === "blob" && (typeof asset.blobKey !== "string" || !asset.blobKey)) invalid("setiap aset blob pada project.json harus memiliki blobKey yang valid.");
     if (asset.kind === "procedural" && asset.blobKey !== undefined) invalid("aset procedural tidak boleh memiliki blobKey.");
   }
-  return { assets };
+  try {
+    return allowMigration ? migrateProjectDoc(parsed) : parseProjectDoc(parsed);
+  } catch (error) {
+    invalid(error instanceof Error ? error.message : "dokumen project.json tidak sesuai skema.");
+  }
+}
+
+type AssetReference = { kind: "image"; mimes: Set<string> } | { kind: "audio"; durations: Set<number> };
+
+function assetReferences(doc: ProjectDoc): Map<string, AssetReference> {
+  const references = new Map<string, AssetReference>();
+  for (const item of doc.assets) {
+    if (item.kind !== "blob") continue;
+    const key = item.blobKey!;
+    const ref = references.get(key);
+    if (ref?.kind === "audio") invalid("kunci berkas audio dan gambar tidak boleh sama.");
+    const mimes = ref?.mimes ?? new Set<string>();
+    if (item.mime !== undefined) {
+      if (!ALLOWED_MIME.has(item.mime)) invalid("tipe MIME aset blob pada project.json tidak valid.");
+      mimes.add(item.mime);
+    }
+    references.set(key, { kind: "image", mimes });
+  }
+  for (const item of doc.audioAssets ?? []) {
+    const ref = references.get(item.blobKey);
+    if (ref?.kind === "image") invalid("kunci berkas audio dan gambar tidak boleh sama.");
+    const durations = ref?.durations ?? new Set<number>();
+    durations.add(item.duration);
+    references.set(item.blobKey, { kind: "audio", durations });
+  }
+  return references;
+}
+
+function validateWavPayload(data: Uint8Array, name: string, durations: ReadonlySet<number>): void {
+  try {
+    const { duration } = parsePcmWav(data);
+    if (durations.size !== 1 || !durations.has(duration)) {
+      throw new Error("durasi WAV tidak cocok dengan project.json.");
+    }
+  } catch (error) {
+    invalid(`audio ${name} tidak valid: ${error instanceof Error ? error.message : "header WAV rusak"}`);
+  }
+}
+
+async function validateImagePayload(blob: Blob, name: string): Promise<void> {
+  try {
+    await readImageFileDimensions(blob);
+  } catch (error) {
+    invalid(`dimensi gambar ${name} tidak valid: ${error instanceof Error ? error.message : "header gambar rusak"}`);
+  }
 }
 
 export async function createProjectArchive(name: string, doc: string, assets: ArchiveAsset[]): Promise<Blob> {
-  const parsed = parseDoc(doc);
+  const parsed = parseDoc(doc, true);
   if (!name.trim()) invalid("nama proyek kosong.");
-  if (assets.length > PROJECT_ARCHIVE_LIMITS.maxAssets) invalid("jumlah gambar melebihi batas 100.");
-  const referenced = new Set<string>();
-  for (const item of parsed.assets) {
-    if (item.kind === "blob") referenced.add(item.blobKey as string);
-  }
+  if (assets.length > PROJECT_ARCHIVE_LIMITS.maxAssets) invalid(`jumlah aset melebihi batas ${PROJECT_ARCHIVE_LIMITS.maxAssets.toLocaleString("id-ID")}.`);
+  const referenced = assetReferences(parsed);
   const byKey = new Map(assets.map((asset) => [asset.blobKey, asset]));
-  if (byKey.size !== assets.length || byKey.size !== referenced.size || [...referenced].some((key) => !byKey.has(key))) {
-    invalid("data gambar proyek hilang atau memiliki referensi tambahan.");
+  if (byKey.size !== assets.length || byKey.size !== referenced.size || [...referenced.keys()].some((key) => !byKey.has(key))) {
+    invalid("data aset proyek hilang atau memiliki referensi tambahan.");
   }
   const manifest: Manifest = { format: FORMAT, version: VERSION, name, assets: [] };
   const entries: ZipEntry[] = [];
   let total = 0;
-  const projectBytes = encoder.encode(doc);
+  const projectBytes = encoder.encode(JSON.stringify(parsed));
   if (projectBytes.length > PROJECT_ARCHIVE_LIMITS.maxProjectBytes) invalid("project.json melebihi batas 8 MiB.");
   total += projectBytes.length;
   entries.push({ name: "project.json", data: projectBytes });
   for (let index = 0; index < assets.length; index += 1) {
     const asset = assets[index]!;
-    if (!asset.name.trim()) invalid("nama file gambar kosong; arsip tidak dapat dibuat.");
-    if (!ALLOWED_MIME.has(asset.mimeType) || asset.blob.type && asset.blob.type !== asset.mimeType || parsed.assets.some((item) => item.kind === "blob" && item.blobKey === asset.blobKey && item.mime !== asset.mimeType)) invalid(`tipe gambar ${asset.name} tidak didukung atau tidak cocok.`);
-    if (asset.blob.size === 0 || asset.blob.size > PROJECT_ARCHIVE_LIMITS.maxAssetBytes) invalid(`gambar ${asset.name} kosong atau melebihi batas 10 MiB.`);
+    const ref = referenced.get(asset.blobKey)!;
+    const label = ref.kind === "audio" ? "audio" : "gambar";
+    if (!asset.name.trim()) invalid(`nama file ${label} kosong; arsip tidak dapat dibuat.`);
+    const supported = ref.kind === "audio" ? asset.mimeType === WAV_MIME
+      : ALLOWED_MIME.has(asset.mimeType) && (ref.mimes.size === 0 || ref.mimes.size === 1 && ref.mimes.has(asset.mimeType));
+    if (!supported || asset.blob.type && asset.blob.type !== asset.mimeType) invalid(`tipe ${label} ${asset.name} tidak didukung atau tidak cocok.`);
+    if (asset.blob.size === 0 || asset.blob.size > PROJECT_ARCHIVE_LIMITS.maxAssetBytes) invalid(`${label} ${asset.name} kosong atau melebihi batas 10 MiB.`);
     total += asset.blob.size;
     if (total > PROJECT_ARCHIVE_LIMITS.maxUncompressedBytes) invalid("ukuran total isi arsip melebihi batas 50 MiB.");
+    if (ref.kind === "image") await validateImagePayload(asset.blob, asset.name);
+    const data = new Uint8Array(await asset.blob.arrayBuffer());
+    if (ref.kind === "audio") validateWavPayload(data, asset.name, ref.durations);
     const path = `assets/${String(index).padStart(3, "0")}.bin`;
     manifest.assets.push({ blobKey: asset.blobKey, path, name: asset.name, mimeType: asset.mimeType, size: asset.blob.size });
-    entries.push({ name: path, data: new Uint8Array(await asset.blob.arrayBuffer()) });
+    entries.push({ name: path, data });
   }
   const manifestBytes = encoder.encode(JSON.stringify(manifest));
   if (manifestBytes.length > PROJECT_ARCHIVE_LIMITS.maxManifestBytes) invalid("manifest melebihi batas 1 MiB.");
@@ -212,23 +269,10 @@ export async function readProjectArchive(file: Blob): Promise<ParsedProjectArchi
   const m = manifest as Partial<Manifest>;
   if (m.format !== FORMAT || m.version !== VERSION) invalid("format atau versi arsip tidak didukung.");
   if (typeof m.name !== "string" || !m.name.trim() || !Array.isArray(m.assets)) invalid("metadata proyek pada manifest tidak valid.");
-  if (m.assets.length > PROJECT_ARCHIVE_LIMITS.maxAssets) invalid("jumlah gambar melebihi batas 100.");
+  if (m.assets.length > PROJECT_ARCHIVE_LIMITS.maxAssets) invalid(`jumlah aset melebihi batas ${PROJECT_ARCHIVE_LIMITS.maxAssets.toLocaleString("id-ID")}.`);
   const doc = decodeUtf8(projectBytes!, "project.json");
-  const parsedDoc = parseDoc(doc);
-  const referenced = new Set<string>();
-  const docMimesByKey = new Map<string, string[]>();
-  for (const item of parsedDoc.assets) {
-    if (item.kind === "blob") {
-      const key = item.blobKey as string;
-      referenced.add(key);
-      if (item.mime !== undefined) {
-        if (typeof item.mime !== "string" || !ALLOWED_MIME.has(item.mime)) invalid("tipe MIME aset blob pada project.json tidak valid.");
-        const mimes = docMimesByKey.get(key) ?? [];
-        mimes.push(item.mime);
-        docMimesByKey.set(key, mimes);
-      }
-    }
-  }
+  const parsedDoc = parseDoc(doc, true);
+  const referenced = assetReferences(parsedDoc);
   const actualPaths = new Set([...files.keys()].filter((path) => path.startsWith("assets/")));
   const seenKeys = new Set<string>();
   const seenPaths = new Set<string>();
@@ -239,17 +283,20 @@ export async function readProjectArchive(file: Blob): Promise<ParsedProjectArchi
     const a = meta as Manifest["assets"][number];
     if (!hasExactKeys(meta as Record<string, unknown>, ["blobKey", "path", "name", "mimeType", "size"])) invalid("metadata gambar memiliki kolom tidak dikenal atau hilang.");
     const expectedPath = `assets/${String(i).padStart(3, "0")}.bin`;
-    if (a.path !== expectedPath || typeof a.blobKey !== "string" || !a.blobKey || typeof a.name !== "string" || !a.name || !ALLOWED_MIME.has(a.mimeType) || !Number.isSafeInteger(a.size) || a.size <= 0 || a.size > PROJECT_ARCHIVE_LIMITS.maxAssetBytes) invalid("metadata atau tipe gambar tidak valid.");
-    const docMimes = docMimesByKey.get(a.blobKey) ?? [];
-    if (docMimes.some((docMime) => docMime !== a.mimeType)) invalid(`tipe gambar ${a.name} tidak cocok dengan project.json.`);
-    if (seenKeys.has(a.blobKey) || seenPaths.has(a.path)) invalid("metadata gambar duplikat.");
+    const ref = referenced.get(a.blobKey);
+    const label = ref?.kind === "audio" ? "audio" : "gambar";
+    const supported = ref?.kind === "audio" ? a.mimeType === WAV_MIME : ALLOWED_MIME.has(a.mimeType);
+    if (a.path !== expectedPath || typeof a.blobKey !== "string" || !a.blobKey || typeof a.name !== "string" || !a.name || !supported || !Number.isSafeInteger(a.size) || a.size <= 0 || a.size > PROJECT_ARCHIVE_LIMITS.maxAssetBytes) invalid(`metadata atau tipe ${label} tidak valid.`);
+    if (ref?.kind === "image" && ref.mimes.size && (ref.mimes.size !== 1 || !ref.mimes.has(a.mimeType))) invalid(`tipe gambar ${a.name} tidak cocok dengan project.json.`);
+    if (seenKeys.has(a.blobKey) || seenPaths.has(a.path)) invalid(`metadata ${label} duplikat.`);
     seenKeys.add(a.blobKey); seenPaths.add(a.path);
     const data = files.get(a.path);
-    if (!data) invalid(`file gambar ${a.path} hilang.`);
-    if (data!.byteLength !== a.size) invalid(`ukuran gambar ${a.path} tidak cocok dengan manifest.`);
-    assetBytes.push({ oldKey: a.blobKey, name: a.name, mimeType: a.mimeType, data: data! });
+    if (!data) invalid(`file ${label} ${a.path} hilang.`);
+    if (data.byteLength !== a.size) invalid(`ukuran ${label} ${a.path} tidak cocok dengan manifest.`);
+    if (ref?.kind === "audio") validateWavPayload(data, a.name, ref.durations);
+    assetBytes.push({ oldKey: a.blobKey, name: a.name, mimeType: a.mimeType, data });
   }
-  if (seenKeys.size !== referenced.size || [...referenced].some((key) => !seenKeys.has(key))) invalid("referensi gambar pada dokumen tidak cocok dengan manifest (gambar hilang atau ekstra).");
+  if (seenKeys.size !== referenced.size || [...referenced.keys()].some((key) => !seenKeys.has(key))) invalid("referensi aset pada dokumen tidak cocok dengan manifest (aset hilang atau ekstra).");
   if (actualPaths.size !== seenPaths.size || [...actualPaths].some((path) => !seenPaths.has(path))) invalid("arsip memuat file gambar ekstra atau tidak terduga.");
   if (files.size !== seenPaths.size + 2 || [...files.keys()].some((path) => path !== "manifest.json" && path !== "project.json" && !seenPaths.has(path))) invalid("arsip memuat entri yang tidak diizinkan.");
   const assets = assetBytes.map((asset) => ({
@@ -258,5 +305,8 @@ export async function readProjectArchive(file: Blob): Promise<ParsedProjectArchi
     mimeType: asset.mimeType,
     blob: new Blob([asset.data as unknown as BlobPart], { type: asset.mimeType }),
   }));
-  return { name: m.name, doc, assets };
+  for (const asset of assets) {
+    if (asset.mimeType !== WAV_MIME) await validateImagePayload(asset.blob, asset.name);
+  }
+  return { name: m.name, doc: JSON.stringify(parsedDoc), assets };
 }

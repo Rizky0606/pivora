@@ -22,21 +22,3 @@ export function SafeAreaTopScrim({
   );
 }
 
-/** Reads a user-picked file as base64 (without the data: URL prefix). */
-export function fileToBase64(
-  file: File,
-): Promise<{ dataBase64: string; mimeType: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      resolve({
-        dataBase64: result.slice(result.indexOf(",") + 1),
-        mimeType: file.type,
-      });
-    };
-    reader.onerror = () =>
-      reject(new Error(`Gambar ${file.name} tidak bisa dibaca.`));
-    reader.readAsDataURL(file);
-  });
-}

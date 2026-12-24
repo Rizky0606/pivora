@@ -22,6 +22,11 @@ The editor UI is currently in Indonesian; this README is in English.
   image and cut it into body parts without leaving the app:
   - Rectangle crop or polygon/lasso selection with a transparent mask that
     follows the shape.
+  - **Potong AI** can propose a transparent mask around a point on a source
+    image. Download the MediaPipe model once per Slice Studio session, pick a
+    point, preview the mask, then confirm to make a new part. The image is
+    processed in the browser, not uploaded. Rectangle and polygon still work
+    offline.
   - Each part gets a name and a body role (front view or side/profile
     near/far roles); parts keep their original registration, so together
     they reassemble the whole image.
@@ -30,13 +35,38 @@ The editor UI is currently in Indonesian; this README is in English.
   - Repair/patch tab: eraser, restore source pixels, manual patch painting
     with colour picking, and canvas expansion. The source image itself is
     never modified.
-- **Rigging** — bone hierarchy with rest pose kept separate from the
-  animated pose, slot attachment to bones, pivot editing (drag or numeric),
-  visibility/lock, undo/redo.
+- **Rigging** — bone hierarchy, separate rest and animated poses, slot attachment,
+  pivot editing, visibility/lock, and Undo/Redo. The stage supports zoom,
+  pan, and direct bone selection. Without an animated constraint, dragging
+  the two-bone IK handle writes ordinary pose keys for both bones.
+- **Animated IK constraints** — in the lower bone inspector, add a clip-local
+  two-bone constraint. Drag the gold target and teal pole in Pose mode,
+  set local angle limits relative to the rest pose, or key the IK/FK blend.
+  Foot lock holds the target in stage coordinates at full IK until the next
+  target key. Playback and export both solve the constraint, without baking
+  over bone keys.
+- **Mesh deformation** — convert a sprite slot to a triangulated grid.
+  Edit its vertices and paint bone weights in Rig mode; in Pose mode,
+  drag vertices to keyframe deformation in the current clip. Each vertex
+  can blend up to four bones, with any remaining weight following the slot.
+  Preview, PNG sequence, and spritesheet export use the same textured mesh.
 - **Animation** — integer-frame timeline, keyframes with smooth / linear /
   ease / step interpolation, beat markers for later sound sync, scheduled image
   swaps (e.g. open hand ↔ fist per beat), playback with looping. Preview
-  bone poses interpolate between frames; exposures and exports stay frame-based.
+  bone poses interpolate between frames; exposures and exports stay
+  frame-based. Bone keyframes can be drag-retimed; Ctrl/Cmd-click or Shift-click
+  selects multiple keys to move together.
+- **Scene** — import another character and its active rig motion from
+  `.animproj`; place it in front of or behind existing objects. Set a
+  screen-fixed background image, or key camera X/Y and zoom per clip.
+  Preview and export use the same camera, independently of viewport zoom.
+- **Reusable animations** — use **Cadangkan proyek** to save a library source,
+  then **Scene → Pustaka animasi** to import selected clips into another
+  project with the same FPS and a compatible rig. Existing clips aren't
+  overwritten.
+- **Audio timeline** — attach an imported PCM WAV to a clip, set its starting
+  frame, source offset, volume, and mute. Lip-sync can generate open/closed
+  mouth swaps from loudness; it does not recognize phonemes.
 - **Built-in sample characters** (procedurally drawn, no image files):
   - Front-facing sample and a side-view (profile) sample facing right,
     with a **Balik arah** (flip direction) button to face left — preview
@@ -53,13 +83,14 @@ The editor UI is currently in Indonesian; this README is in English.
   - **Reset contoh** restores either sample exactly as first created.
 - **Canvas presets** — 1920×1080, 1080×1920, and 1024×1024 at 24 or 30 FPS,
   ready for landscape or vertical video.
-- **Export for animated video** — transparent PNG sequence (ZIP, sequential
-  frame names) or spritesheet + JSON metadata. Preview samples bone poses
-  between frames during playback; image exposures and exported frames stay
-  on the project FPS. These are rendered animation assets, not editable
-  project backups.
+- **Animation export** — PNG sequence (ZIP), spritesheet + JSON, GIF, or
+  WebM (with Opus if the clip has an audible WAV track and the browser
+  supports encoding). Each export renders the selected frames through the same
+  evaluator as the stage. GIF and WebM offer quality presets, progress,
+  cancellation, and either transparency or a chosen matte for transparent
+  projects. These are rendered assets, not editable project backups.
 - **Portable project backups** — download the active project and its imported
-  image assets as a versioned `.animproj` archive, then import it as a new
+  image and WAV assets as a versioned `.animproj` archive, then import it as a new
   copy. Import never overwrites an existing project.
 
 ## Getting started
@@ -83,29 +114,40 @@ sample walking, so the walk/run gait is visible immediately.
 | `npm run build`     | Typecheck, then build to `dist/`.             |
 | `npm run preview`   | Preview the production build locally.         |
 | `npm run typecheck` | Run the TypeScript compiler without emitting. |
+| `npm run test:e2e`  | Run the isolated Chromium editor workflow.     |
+
+Run `npx playwright install chromium` once before running the browser test locally.
 
 ## Local-first storage
 
-Pivora has no backend and makes no network calls. Projects, imported
-images, and clips are stored in your browser's **IndexedDB** (see
+Pivora has no backend. The optional AI cut tool downloads model and
+WASM files only after you request them. Projects, imported images and audio,
+and clips are stored in your browser's **IndexedDB** (see
 `src/api.ts`):
 
 - one record per project holding the serialized editor document
   (bones, slots, attachments, clips, keyframes);
-- imported image bytes stored as Blobs, referenced from the document by
+- imported image and WAV bytes stored as Blobs, referenced from the document by
   key — never as base64 inside the document.
 
-Autosave persists every edit, so work survives a refresh. Clearing the
+Autosave persists every edit, so work survives a refresh. The **Lainnya**
+menu shows the browser's estimated storage use and quota for all local
+projects. Superseded editor-generated cel images no longer count toward
+backup limits once no clip, slot, or artwork source uses them; Undo/Redo
+can still restore them while the edit remains in history. Imported images
+and unmarked legacy assets are kept. Clearing the
 browser's site data deletes the projects, so export anything you want to
  keep. A versioned `.animproj` backup carries the editable project document
  and its imported images; importing it creates a separate project copy and
  does not replace the source or any existing project. PNG sequence and
  spritesheet exports contain rendered animation frames only and are not
-project backups. Backups support up to 100 images, 10 MiB per image, 50 MiB
+project backups. Backups support up to 1,000 images, 10 MiB per image, 50 MiB
 of total uncompressed archive content, an 8 MiB project document, a 1 MiB
-manifest, and a 52 MiB input ZIP. Invalid or oversized archives are rejected
-without replacing existing projects. The sample characters are drawn
-procedurally in code (`src/model.ts`), so the repo ships
+manifest, and a 52 MiB input ZIP. Imported PNG/JPEG/WebP images are limited to
+8,192 pixels per edge and 32 million pixels total, checked from the encoded
+header before decoding. Invalid or oversized archives are rejected without
+replacing existing projects. The sample characters are drawn
+procedurally in code (`src/sampleArtwork.ts`), so the repo ships
 no binary artwork.
 
 ## Project structure
@@ -138,24 +180,37 @@ pivora/
 - Add overlap and counter-motion: hips lead, chest/head follow; arms counter-swing against the same-side leg. Keep planted feet fixed during contact to avoid sliding.
 - Check the loop boundary, joint pivots, part overlap, and silhouette at playback speed. Use more keys only where the motion changes direction or timing.
 
+- Draw on the stage from a sequence slot's **Gambar cel frame aktif** button. Brush and eraser edits support stroke-level Undo/Redo (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`) while the stage is focused. **Simpan cel** commits the drawing as one project edit.
+- Duplicate an exposure to reuse its image until either copy is edited. Set per-exposure registration X/Y to align drawings without moving the slot or changing its pivot.
+- In the expanded timeline, copy selected bone and slot keys with `Ctrl/Cmd+C` and paste at the playhead with `Ctrl/Cmd+V`; pasted keys keep their relative timing and never overwrite existing keys. Use the curve buttons to change interpolation for the selection and `+`/`−` to zoom.
+
 The animation model is `Bone → Slot → Attachment`, where an attachment is
 either a single sprite (cut-out part) or a frame sequence. Export time is
 canonical integer frames; rotations are degrees in the document. Preview
-and export share `evaluate()` + `drawScene()` in `src/model.ts`; playback
+and export share the evaluator in `src/animationEvaluator.ts` and the
+Canvas renderer in `src/canvasRenderer.ts`; playback
 samples bone poses at fractional frames, while exposures and exports stay
 discrete.
 
 ## Known limitations
 
-- 2D cut-out only — no 3D, mesh deformation, or IK yet; walk/run are
-  in-place FK cycles whose ground contact is keyframed, not solved.
-- No AI segmentation/auto-rigging, background removal, multi-character
-  scene mode, camera, or audio yet; patching sliced artwork is manual
-  painting, not automatic reconstruction.
-- No GIF/WebM export yet — export a transparent PNG sequence and composite
-  it with background, voice, and subtitles in your video pipeline. PNG and
-  spritesheet exports are animation renders, not editable project backups;
-  use the versioned `.animproj` archive to preserve a project and its images.
+- 2D only. Mesh topology is a fixed grid per slot; vertex positions and bone
+  weights are editable, but triangles cannot be added or removed individually.
+  Built-in walk/run clips remain in-place FK cycles. IK controls independent
+  two-bone chains (no overlapping chains or full-body solver). A locked
+  target may still be unreachable because of limb length or angle limits.
+- AI proposes a mask for one selected object; it does not identify all body
+  parts or build a rig. Repairing missing pixels requires manual painting.
+  Each clip supports one PCM WAV track. Only WebM includes audio.
+- GIF follows the clip loop setting, rounds frame timing to centiseconds,
+  supports up to 50 FPS, and uses 1-bit transparency. WebM uses WebCodecs (VP9 or VP8), so encoder
+  support depends on the browser and requested resolution; alpha playback
+  depends on the player. There is no MP4 export. PNG sequence remains the
+  lossless option for compositing.
+- GIF: at most 2,048 px per edge, 180 million pixels across the frame range,
+  and 64 MiB output. WebM: at most 4,096 px per edge, 1 billion pixels across
+  the range, and 128 MiB output. Reduce the scale or range if needed.
+  Use `.animproj` to back up the editable project and its images.
 
 ## Copyright
 

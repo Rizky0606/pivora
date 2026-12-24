@@ -1,19 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { makeZip, type ZipEntry } from "./zip";
 import { createProjectArchive, readProjectArchive } from "./projectArchive";
+import { blankDoc } from "./model";
 
-const docFor = (blobKey = "assets/original") => JSON.stringify({
-  name: "Karakter",
-  width: 320,
-  height: 240,
-  fps: 24,
-  assets: [{ id: "image-1", name: "gambar.png", kind: "blob", blobKey, width: 2, height: 2, mime: "image/png" }],
-  bones: [],
-  slots: [],
-  clips: [],
-});
+const docFor = (blobKey = "assets/original") => {
+  const doc = blankDoc(320, 240, 24, "Karakter");
+  doc.assets.push({ id: "image-1", name: "gambar.png", kind: "blob", blobKey, width: 2, height: 2, mime: "image/png" });
+  return JSON.stringify(doc);
+};
 
-const assetBytes = new Uint8Array([0, 255, 17, 80, 42]);
+const assetBytes = new Uint8Array(24);
+assetBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+assetBytes.set([0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 8);
+new DataView(assetBytes.buffer).setUint32(16, 2);
+new DataView(assetBytes.buffer).setUint32(20, 2);
 const asset = () => ({
   blobKey: "assets/original",
   name: "gambar.png",
@@ -51,11 +51,45 @@ function rawArchive(options: {
 
 describe("portable project archive", () => {
   it("round-trips document and exact image bytes", async () => {
-    const archive = await createProjectArchive("Karakter", docFor(), [asset()]);
+    const serialized = docFor();
+    const archive = await createProjectArchive("Karakter", serialized, [asset()]);
     const imported = await readProjectArchive(archive);
     expect(imported.name).toBe("Karakter");
-    expect(imported.doc).toBe(docFor());
+    expect(imported.doc).toBe(serialized);
     expect([...new Uint8Array(await imported.assets[0]!.blob.arrayBuffer())]).toEqual([...assetBytes]);
+  });
+
+  it("backs up a frame-by-frame project beyond the former 100-image limit", async () => {
+    const doc = blankDoc(320, 240, 24, "Cel panjang");
+    const template = asset();
+    const assets = Array.from({ length: 120 }, (_, index) => ({
+      ...template, blobKey: `blob-${index}`,
+    }));
+    doc.assets = assets.map(({ blobKey }) => ({
+      id: blobKey, name: blobKey, blobKey, kind: "blob",
+      width: 2, height: 2, mime: "image/png", generatedCel: true,
+    }));
+    doc.slots.push({
+      id: "drawing", name: "Drawing", boneId: null, visible: true, locked: false,
+      z: 0, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, pivotX: 0, pivotY: 0,
+      attachment: {
+        kind: "sequence", loop: false,
+        frames: doc.assets.map(({ id }) => ({ id: `frame-${id}`, assetId: id, duration: 1 })),
+      },
+    });
+    doc.clips[0]!.duration = 120;
+
+    const restored = await readProjectArchive(await createProjectArchive(doc.name, JSON.stringify(doc), assets));
+    expect(restored.assets).toHaveLength(120);
+    expect(JSON.parse(restored.doc).slots[0].attachment).toEqual(doc.slots[0]!.attachment);
+  });
+
+  it("exports a legacy document as the current schema", async () => {
+    const legacy = JSON.parse(docFor()) as Record<string, unknown>;
+    delete legacy.schemaVersion;
+    const archive = await createProjectArchive("Karakter", JSON.stringify(legacy), [asset()]);
+    const imported = await readProjectArchive(archive);
+    expect(JSON.parse(imported.doc).schemaVersion).toBe(1);
   });
 
   it("rejects invalid signatures and unsupported versions", async () => {
@@ -63,11 +97,34 @@ describe("portable project archive", () => {
     await expect(readProjectArchive(rawArchive({ version: 2 }))).rejects.toThrow(/versi.*tidak didukung/i);
   });
 
+  it("upgrades a legacy archive document missing schemaVersion", async () => {
+    const legacy = JSON.parse(docFor()) as Record<string, unknown>;
+    delete legacy.schemaVersion;
+    const imported = await readProjectArchive(rawArchive({ doc: JSON.stringify(legacy) }));
+    expect(JSON.parse(imported.doc).schemaVersion).toBe(1);
+  });
+
   it("rejects missing, extra, duplicate, and unsafe entries", async () => {
     await expect(readProjectArchive(rawArchive({ includeAsset: false }))).rejects.toThrow(/hilang/i);
     await expect(readProjectArchive(rawArchive({ extra: [{ name: "unexpected.bin", data: new Uint8Array([1]) }] }))).rejects.toThrow(/tidak diizinkan/i);
     await expect(readProjectArchive(rawArchive({ duplicate: true }))).rejects.toThrow(/duplikat/i);
     await expect(readProjectArchive(rawArchive({ assetPath: "../outside.bin" }))).rejects.toThrow(/path.*aman/i);
+  });
+
+  it("rejects assets with excessive dimensions before accepting an archive", async () => {
+    const oversized = new Uint8Array(assetBytes);
+    new DataView(oversized.buffer).setUint32(16, 9000);
+    const archive = makeZip([
+      { name: "manifest.json", data: new TextEncoder().encode(JSON.stringify({
+        format: "pivora-animproj",
+        version: 1,
+        name: "Karakter",
+        assets: [{ blobKey: "assets/original", path: "assets/000.bin", name: "gambar.png", mimeType: "image/png", size: oversized.length }],
+      })) },
+      { name: "project.json", data: new TextEncoder().encode(docFor()) },
+      { name: "assets/000.bin", data: oversized },
+    ]);
+    await expect(readProjectArchive(archive)).rejects.toThrow(/dimensi gambar.*8192/i);
   });
 
   it("rejects corrupted entry bytes", async () => {
@@ -98,28 +155,30 @@ describe("portable project archive", () => {
   });
 
   it("rejects unbacked blob assets and blob references on procedural assets", async () => {
-    const missingKey = JSON.stringify({ assets: [{ id: "broken", kind: "blob" }], bones: [], slots: [], clips: [] });
-    await expect(readProjectArchive(rawArchive({ doc: missingKey }))).rejects.toThrow(/blobKey.*valid/i);
-    const proceduralKey = JSON.stringify({ assets: [{ id: "procedural", kind: "procedural", blobKey: "assets/original" }], bones: [], slots: [], clips: [] });
-    await expect(readProjectArchive(rawArchive({ doc: proceduralKey }))).rejects.toThrow(/procedural.*tidak boleh memiliki blobKey/i);
+    const missingKeyDoc = blankDoc(320, 240, 24, "Karakter");
+    missingKeyDoc.assets.push({ id: "broken", name: "broken.png", kind: "blob", width: 2, height: 2, mime: "image/png" } as never);
+    await expect(readProjectArchive(rawArchive({ doc: JSON.stringify(missingKeyDoc) }))).rejects.toThrow(/aset blob.*blobKey yang valid/i);
+    const proceduralDoc = blankDoc(320, 240, 24, "Karakter");
+    proceduralDoc.assets.push({ id: "procedural", name: "generated", kind: "procedural", proceduralId: "part", width: 2, height: 2, blobKey: "assets/original" } as never);
+    await expect(readProjectArchive(rawArchive({ doc: JSON.stringify(proceduralDoc) }))).rejects.toThrow(/aset procedural tidak boleh memiliki blobKey/i);
   });
 
   it("rejects conflicting or invalid MIME values across repeated blob references", async () => {
-    const conflicting = JSON.stringify({
-      assets: [
-        { id: "first", kind: "blob", blobKey: "assets/original", mime: "image/jpeg" },
-        { id: "second", kind: "blob", blobKey: "assets/original", mime: "image/png" },
-      ],
-      bones: [], slots: [], clips: [],
-    });
-    await expect(readProjectArchive(rawArchive({ doc: conflicting }))).rejects.toThrow(/tidak cocok dengan project\.json/i);
-    const invalid = JSON.stringify({ assets: [{ id: "bad-mime", kind: "blob", blobKey: "assets/original", mime: "text/plain" }], bones: [], slots: [], clips: [] });
-    await expect(readProjectArchive(rawArchive({ doc: invalid }))).rejects.toThrow(/tipe MIME aset blob.*tidak valid/i);
+    const conflictingDoc = blankDoc(320, 240, 24, "Karakter");
+    conflictingDoc.assets.push(
+      { id: "first", name: "first.jpg", kind: "blob", blobKey: "assets/original", width: 2, height: 2, mime: "image/jpeg" },
+      { id: "second", name: "second.png", kind: "blob", blobKey: "assets/original", width: 2, height: 2, mime: "image/png" },
+    );
+    await expect(readProjectArchive(rawArchive({ doc: JSON.stringify(conflictingDoc) }))).rejects.toThrow(/tidak cocok dengan project\.json/i);
+    const invalidDoc = blankDoc(320, 240, 24, "Karakter");
+    invalidDoc.assets.push({ id: "bad-mime", name: "bad.png", kind: "blob", blobKey: "assets/original", width: 2, height: 2, mime: "text/plain" } as never);
+    await expect(readProjectArchive(rawArchive({ doc: JSON.stringify(invalidDoc) }))).rejects.toThrow(/assets\[0\]\.mime.*tidak didukung/i);
   });
 
   it("requires archive asset references and manifest rows to match", async () => {
     await expect(readProjectArchive(rawArchive({ doc: docFor("assets/missing") }))).rejects.toThrow(/tidak cocok/i);
-    const noAssets = JSON.stringify({ assets: [], bones: [], slots: [], clips: [] });
-    await expect(readProjectArchive(rawArchive({ doc: noAssets }))).rejects.toThrow(/ekstra/i);
+    const noAssets = blankDoc(320, 240, 24, "Karakter");
+    noAssets.assets = [];
+    await expect(readProjectArchive(rawArchive({ doc: JSON.stringify(noAssets) }))).rejects.toThrow(/ekstra/i);
   });
 });

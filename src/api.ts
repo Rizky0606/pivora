@@ -6,13 +6,18 @@
 //
 //   - "projects" store: one record per project; `doc` is the serialized
 //     editor document (bones, slots, attachments, clips, keyframes).
-//   - "assets" store: imported image bytes as Blobs, keyed by `blobKey`.
+//   - "assets" store: imported image and WAV Blobs, keyed by `blobKey`.
 //     The document only references blob keys, never base64.
 //
 // Asset URLs handed to the UI are object URLs created from the stored
 // Blobs, so projects and images survive a page refresh with no server.
 
 import { createProjectArchive, readProjectArchive } from "./projectArchive";
+import { readImageFileDimensions } from "./imageLimits";
+import { migrateProjectDoc, parseProjectDoc } from "./projectValidation";
+import { blobKeysInSerializedDoc as blobKeysInDoc } from "./assetHistory";
+import { readPcmWav, WAV_MIME } from "./audioMedia";
+import type { ProjectDoc } from "./model";
 
 export interface ProjectSummary {
   id: string;
@@ -43,8 +48,7 @@ const DB_NAME = "pivora";
 const DB_VERSION = 1;
 const PROJECTS_STORE = "projects";
 const ASSETS_STORE = "assets";
-// ~10 MB of image bytes once base64-decoded.
-const MAX_ASSET_BASE64_CHARS = 14_000_000;
+const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 /** Object URLs already created for stored assets, reused across loads. */
@@ -99,9 +103,14 @@ async function withStore<T>(
       tx.onabort = () =>
         reject(tx.error ?? new Error("Transaksi penyimpanan lokal dibatalkan."));
     });
-    const result = await run(tx.objectStore(storeName));
-    await done;
-    return result;
+    try {
+      const result = await run(tx.objectStore(storeName));
+      await done;
+      return result;
+    } catch (error) {
+      await done.catch(() => undefined);
+      throw error;
+    }
   } finally {
     db.close();
   }
@@ -120,22 +129,6 @@ function docMeta(docText: string): { width: number; height: number; fps: number 
   }
 }
 
-function blobKeysInDoc(docText: string): string[] {
-  try {
-    const parsed = JSON.parse(docText) as { assets?: unknown };
-    if (!Array.isArray(parsed.assets)) return [];
-    const keys: string[] = [];
-    for (const asset of parsed.assets) {
-      if (asset && typeof asset === "object") {
-        const key = (asset as Record<string, unknown>).blobKey;
-        if (typeof key === "string" && key) keys.push(key);
-      }
-    }
-    return keys;
-  } catch {
-    return [];
-  }
-}
 function revokeObjectUrls(blobKeys: readonly string[]): void {
   for (const key of blobKeys) {
     const url = objectUrlCache.get(key);
@@ -154,7 +147,7 @@ function deleteUnreferencedAssetsInTransaction(
   if (!candidates.length) return Promise.resolve({ deleted: [], remaining: [] });
   return new Promise((resolve, reject) => {
     const projectsRequest = projectStore.getAll() as IDBRequest<ProjectRecord[]>;
-    projectsRequest.onerror = () => reject(projectsRequest.error ?? new Error("Gagal memeriksa referensi gambar."));
+    projectsRequest.onerror = () => reject(projectsRequest.error ?? new Error("Gagal memeriksa referensi aset."));
     projectsRequest.onsuccess = () => {
       const used = new Set<string>();
       for (const project of projectsRequest.result) {
@@ -171,7 +164,7 @@ function deleteUnreferencedAssetsInTransaction(
       let pending = eligible.length;
       for (const key of eligible) {
         const lookup = assetStore.get(key) as IDBRequest<AssetRecord | undefined>;
-        lookup.onerror = () => reject(lookup.error ?? new Error("Gagal memeriksa gambar yatim."));
+        lookup.onerror = () => reject(lookup.error ?? new Error("Gagal memeriksa aset yatim."));
         lookup.onsuccess = () => {
           if (!lookup.result) {
             pending -= 1;
@@ -179,7 +172,7 @@ function deleteUnreferencedAssetsInTransaction(
             return;
           }
           const request = assetStore.delete(key);
-          request.onerror = () => reject(request.error ?? new Error("Gagal menghapus gambar yatim."));
+          request.onerror = () => reject(request.error ?? new Error("Gagal menghapus aset yatim."));
           request.onsuccess = () => {
             deleted.push(key);
             pending -= 1;
@@ -203,8 +196,8 @@ async function collectUnreferencedAssets(
     const tx = db.transaction([PROJECTS_STORE, ASSETS_STORE], "readwrite");
     const done = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("Transaksi pembersihan gambar gagal."));
-      tx.onabort = () => reject(tx.error ?? new Error("Transaksi pembersihan gambar dibatalkan."));
+      tx.onerror = () => reject(tx.error ?? new Error("Transaksi pembersihan aset gagal."));
+      tx.onabort = () => reject(tx.error ?? new Error("Transaksi pembersihan aset dibatalkan."));
     });
     const pendingDeletion = deleteUnreferencedAssetsInTransaction(
       tx.objectStore(PROJECTS_STORE),
@@ -267,15 +260,7 @@ function assertValidDoc(docText: string): void {
   } catch {
     throw new Error("Dokumen proyek tidak valid (bukan JSON).");
   }
-  if (!parsed || typeof parsed !== "object") {
-    throw new Error("Dokumen proyek tidak valid.");
-  }
-  const doc = parsed as Record<string, unknown>;
-  for (const field of ["assets", "bones", "slots", "clips"]) {
-    if (!Array.isArray(doc[field])) {
-      throw new Error(`Dokumen proyek tidak valid: kolom ${field} hilang.`);
-    }
-  }
+  parseProjectDoc(parsed);
 }
 
 function assertProjectInput(id: string, name: string, doc: string): void {
@@ -287,12 +272,6 @@ function assertProjectInput(id: string, name: string, doc: string): void {
 async function getAllProjects(): Promise<ProjectRecord[]> {
   return withStore(PROJECTS_STORE, "readonly", (store) =>
     requestToPromise(store.getAll() as IDBRequest<ProjectRecord[]>),
-  );
-}
-
-async function getProjectRecord(id: string): Promise<ProjectRecord | undefined> {
-  return withStore(PROJECTS_STORE, "readonly", (store) =>
-    requestToPromise(store.get(id) as IDBRequest<ProjectRecord | undefined>),
   );
 }
 
@@ -316,6 +295,7 @@ async function exportProjectArchive(id: string): Promise<Blob> {
     const projectRequest = tx.objectStore(PROJECTS_STORE).get(id) as IDBRequest<ProjectRecord | undefined>;
     const readResult = new Promise<{
       project: ProjectRecord | undefined;
+      doc: string;
       keys: string[];
       records: Array<AssetRecord | undefined>;
     }>((resolve, reject) => {
@@ -323,14 +303,14 @@ async function exportProjectArchive(id: string): Promise<Blob> {
       projectRequest.onsuccess = () => {
         const project = projectRequest.result;
         if (!project) {
-          resolve({ project, keys: [], records: [] });
+          resolve({ project, doc: "", keys: [], records: [] });
           return;
         }
         try {
-          assertValidDoc(project.doc);
-          const keys = [...new Set(blobKeysInDoc(project.doc))];
+          const serializedDoc = JSON.stringify(migrateProjectDoc(JSON.parse(project.doc) as unknown));
+          const keys = [...new Set(blobKeysInDoc(serializedDoc))];
           if (!keys.length) {
-            resolve({ project, keys, records: [] });
+            resolve({ project, doc: serializedDoc, keys, records: [] });
             return;
           }
           const records: Array<AssetRecord | undefined> = new Array(keys.length);
@@ -338,11 +318,11 @@ async function exportProjectArchive(id: string): Promise<Blob> {
           const assetStore = tx.objectStore(ASSETS_STORE);
           keys.forEach((key, index) => {
             const request = assetStore.get(key) as IDBRequest<AssetRecord | undefined>;
-            request.onerror = () => reject(request.error ?? new Error("Gagal membaca gambar proyek untuk arsip."));
+            request.onerror = () => reject(request.error ?? new Error("Gagal membaca aset proyek untuk arsip."));
             request.onsuccess = () => {
               records[index] = request.result;
               pending -= 1;
-              if (pending === 0) resolve({ project, keys, records });
+              if (pending === 0) resolve({ project, doc: serializedDoc, keys, records });
             };
           });
         } catch (error) {
@@ -361,11 +341,11 @@ async function exportProjectArchive(id: string): Promise<Blob> {
     const project = read.project;
     if (!project) throw new Error("Proyek tidak ditemukan untuk diekspor.");
     const assets = read.records.map((record, index) => {
-      if (!record) throw new Error(`Gambar proyek dengan kunci ${read.keys[index]} tidak ditemukan; arsip tidak dibuat.`);
-      if (!record.blob || record.key !== read.keys[index]) throw new Error(`Data gambar ${record.name} rusak; arsip tidak dibuat.`);
+      if (!record) throw new Error(`Aset proyek dengan kunci ${read.keys[index]} tidak ditemukan; arsip tidak dibuat.`);
+      if (!record.blob || record.key !== read.keys[index]) throw new Error(`Data aset ${record.name} rusak; arsip tidak dibuat.`);
       return { blobKey: record.key, name: record.name, mimeType: record.mimeType, blob: record.blob };
     });
-    return await createProjectArchive(project.name, project.doc, assets);
+    return await createProjectArchive(project.name, read.doc, assets);
   } finally {
     db.close();
   }
@@ -377,10 +357,11 @@ async function importProjectArchive(file: Blob): Promise<{ id: string; name: str
   const now = Date.now();
   const newKeys = archive.assets.map(() => generatedId("assets"));
   const keyByOld = new Map(archive.assets.map((asset, index) => [asset.oldKey, newKeys[index]!]));
-  const parsed = JSON.parse(archive.doc) as { assets: Array<Record<string, unknown>> };
+  const parsed = JSON.parse(archive.doc) as ProjectDoc;
   for (const asset of parsed.assets) {
-    if (typeof asset.blobKey === "string") asset.blobKey = keyByOld.get(asset.blobKey)!;
+    if (asset.kind === "blob") asset.blobKey = keyByOld.get(asset.blobKey!)!;
   }
+  for (const asset of parsed.audioAssets ?? []) asset.blobKey = keyByOld.get(asset.blobKey)!;
   const doc = JSON.stringify(parsed);
   const project: ProjectRecord = { id, name: archive.name, doc, createdAt: now, updatedAt: now };
   const assets: AssetRecord[] = archive.assets.map((asset, index) => ({
@@ -448,6 +429,7 @@ async function assetUrl(blobKey: string): Promise<string | null> {
     requestToPromise(store.get(blobKey) as IDBRequest<AssetRecord | undefined>),
   );
   if (!record) return null;
+  if (record.mimeType !== WAV_MIME) await readImageFileDimensions(record.blob);
   const url = URL.createObjectURL(record.blob);
   objectUrlCache.set(blobKey, url);
   return url;
@@ -479,7 +461,7 @@ export const api = {
     };
   },
 
-  /** Loads one project document plus object URLs for its image assets. */
+  /** Loads one project document plus object URLs for its assets. */
   async getProject(args: { id: string }): Promise<{
     id: string;
     name: string;
@@ -487,18 +469,40 @@ export const api = {
     assetUrls: Record<string, string>;
     updatedAt: string;
   }> {
-    const row = await getProjectRecord(args.id);
-    if (!row) throw new Error("Proyek tidak ditemukan.");
+    const migrated = await withStore(PROJECTS_STORE, "readwrite", (store) =>
+      new Promise<{ row: ProjectRecord; serializedDoc: string } | null>((resolve, reject) => {
+        const request = store.get(args.id) as IDBRequest<ProjectRecord | undefined>;
+        request.onerror = () => reject(request.error ?? new Error("Gagal membaca proyek."));
+        request.onsuccess = () => {
+          const row = request.result;
+          if (!row) {
+            resolve(null);
+            return;
+          }
+          try {
+            const projectDoc = migrateProjectDoc(JSON.parse(row.doc) as unknown);
+            const serializedDoc = JSON.stringify(projectDoc);
+            const migratedRow = serializedDoc === row.doc ? row : { ...row, doc: serializedDoc };
+            if (migratedRow !== row) store.put(migratedRow);
+            resolve({ row: migratedRow, serializedDoc });
+          } catch (error) {
+            reject(new Error(`Dokumen proyek tersimpan rusak: ${error instanceof Error ? error.message : "format tidak valid"}`));
+          }
+        };
+      }),
+    );
+    if (!migrated) throw new Error("Proyek tidak ditemukan.");
+    const { row, serializedDoc } = migrated;
     const assetUrls: Record<string, string> = {};
-    for (const key of blobKeysInDoc(row.doc)) {
-      // A missing blob leaves the slot imageless; the doc still loads.
+    for (const key of blobKeysInDoc(serializedDoc)) {
+      // An absent blob leaves that image or track unavailable without blocking project load.
       const url = await assetUrl(key);
       if (url) assetUrls[key] = url;
     }
     return {
       id: row.id,
       name: row.name,
-      doc: row.doc,
+      doc: serializedDoc,
       assetUrls,
       updatedAt: new Date(row.updatedAt).toISOString(),
     };
@@ -565,7 +569,7 @@ export const api = {
         await done;
       } catch (error) {
         if (collision) return { id: args.id, created: false };
-        if (missingAsset) throw new Error("Gambar tidak lagi tersedia; impor ulang sebelum membuat proyek.");
+        if (missingAsset) throw new Error("Aset tidak lagi tersedia; impor ulang sebelum membuat proyek.");
         throw error;
       }
       return { id: args.id, created: true };
@@ -640,7 +644,7 @@ export const api = {
       };
       await done.catch((error: unknown) => {
         if (!request.result) throw new Error("Proyek tidak ditemukan.");
-        if (missingAsset) throw new Error("Gambar baru tidak lagi tersedia; impor ulang sebelum menyimpan.");
+        if (missingAsset) throw new Error("Aset baru tidak lagi tersedia; impor ulang sebelum menyimpan.");
         throw error;
       });
       revokeObjectUrls(deleted);
@@ -650,18 +654,41 @@ export const api = {
     }
   },
 
-  /** Deletes a project and its imported image assets atomically. */
+  /** Deletes a project and releases its unreferenced assets atomically. */
   async deleteProject(args: { id: string; retainedBlobKeys?: string[] }): Promise<{ ok: true }> {
     await deleteProject(args.id, args.retainedBlobKeys);
     return { ok: true };
   },
 
-  /** Collects candidate image blobs absent from every saved or retained document. */
+  /** Collects candidate blobs absent from every saved or retained document. */
   async collectUnreferencedAssets(args: {
     blobKeys: string[];
     retainedBlobKeys?: string[];
   }): Promise<{ deletedBlobKeys: string[]; remainingBlobKeys: string[] }> {
     return collectUnreferencedAssets(args.blobKeys, args.retainedBlobKeys);
+  },
+
+  /** Stores validated PCM WAV data with a canonical MIME, regardless of file-picker metadata. */
+  async uploadAudio(args: { name: string; blob: Blob }): Promise<{ blobKey: string; url: string; duration: number }> {
+    if (!args.name.trim()) throw new Error("Nama file WAV kosong.");
+    const { duration } = await readPcmWav(args.blob);
+    const blob = args.blob.type === WAV_MIME
+      ? args.blob
+      : args.blob.slice(0, args.blob.size, WAV_MIME);
+    const blobKey = generatedId("audio");
+    const record: AssetRecord = { key: blobKey, name: args.name, mimeType: WAV_MIME, blob, createdAt: Date.now() };
+    await withStore(ASSETS_STORE, "readwrite", (store) => requestToPromise(store.add(record)));
+    const url = URL.createObjectURL(blob);
+    objectUrlCache.set(blobKey, url);
+    return { blobKey, url, duration };
+  },
+
+  async readAudio(blobKey: string) {
+    const record = await withStore(ASSETS_STORE, "readonly", (store) =>
+      requestToPromise(store.get(blobKey) as IDBRequest<AssetRecord | undefined>),
+    );
+    if (!record || record.mimeType !== WAV_MIME) throw new Error("File WAV tidak tersedia; impor ulang audio klip.");
+    return readPcmWav(record.blob);
   },
 
   /**
@@ -671,30 +698,25 @@ export const api = {
   async uploadAsset(args: {
     name: string;
     mimeType: string;
-    dataBase64: string;
+    blob: Blob;
   }): Promise<{ blobKey: string; url: string }> {
     if (!args.name) throw new Error("Nama file gambar kosong.");
     if (!ALLOWED_MIME.has(args.mimeType)) {
       throw new Error("Format gambar harus PNG, JPG, atau WebP.");
     }
-    if (args.dataBase64.length > MAX_ASSET_BASE64_CHARS) {
+    if (!(args.blob instanceof Blob) || args.blob.size === 0) {
+      throw new Error("File gambar kosong atau rusak.");
+    }
+    if (args.blob.size > MAX_ASSET_BYTES) {
       throw new Error("Gambar lebih dari 10 MB. Kecilkan dulu, lalu impor lagi.");
     }
-    let binary: string;
-    try {
-      binary = atob(args.dataBase64);
-    } catch {
-      throw new Error("Data gambar tidak valid.");
-    }
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    if (bytes.length === 0) throw new Error("File gambar kosong atau rusak.");
+    await readImageFileDimensions(args.blob);
+    const blob = args.blob.type === args.mimeType
+      ? args.blob
+      : args.blob.slice(0, args.blob.size, args.mimeType);
     const blobKey = `assets/${Date.now().toString(36)}-${Math.random()
       .toString(36)
       .slice(2, 10)}`;
-    const blob = new Blob([bytes], { type: args.mimeType });
     const record: AssetRecord = {
       key: blobKey,
       name: args.name,

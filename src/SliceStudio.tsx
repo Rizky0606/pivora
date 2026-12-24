@@ -1,6 +1,6 @@
 // Artwork slicing workspace (MVP-1): import one whole character image,
-// cut it into body parts (rectangle crop or polygon/lasso mask), give each
-// part a role, patch holes / clean edges, then build the standard rig so
+// cut it into body parts (rectangle, polygon/lasso, or assisted mask), give
+// each part a role, patch holes / clean edges, then build the standard rig so
 // preset clips apply. The source image is stored untouched; every part is
 // a new PNG asset whose slice metadata keeps its original registration.
 
@@ -12,22 +12,21 @@ import {
   type ChangeEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { fileToBase64 } from "./platform";
+import { loadAssistedSegmenter, type AssistedCut, type AssistedSegmenter } from "./assistedSegmentation";
+import { readImageFileDimensions, validateImageDimensions } from "./imageLimits";
 import {
   ALL_PRESET_CLIPS,
   BONE_ROLE_LABELS,
-  PART_ROLES,
   PRESET_CLIPS,
   SIDE_PRESET_CLIPS,
   applyPresetAfterRigCompletion,
   applyPresetClip,
   buildRigFromParts,
-  makeWholeCharacterCanvas,
-  makeWholeSideCharacterCanvas,
-  partRoleInfo,
   presetCompatibility,
-  restBoneWorldPoses,
-  rotatePoint,
+} from "./animationPresets";
+import {
+  PART_ROLES,
+  partRoleInfo,
   uid,
   type ArtworkSource,
   type Asset,
@@ -36,13 +35,43 @@ import {
   type SliceRect,
   type Slot,
 } from "./model";
+import { makeWholeCharacterCanvas, makeWholeSideCharacterCanvas } from "./sampleArtwork";
+import { canvasToBlob } from "./canvasRenderer";
+import { restBoneWorldPoses, rotatePoint } from "./animationEvaluator";
 
 type SliceTab = "potong" | "perbaiki";
-type CutTool = "kotak" | "polygon" | "geser";
+type CutTool = "kotak" | "polygon" | "geser" | "ai";
 type RepairTool = "hapus" | "pulihkan" | "cat" | "ambil";
 interface Pt {
   x: number;
   y: number;
+}
+
+const MESH_SLICE_MESSAGE = "Ubah bagian mesh menjadi sprite sebelum memotong ulang atau memperbaikinya.";
+const SHARED_MESH_TEXTURE_MESSAGE = "Ganti gambar bagian ini sebelum mengeditnya; gambar ini juga dipakai sebagai tekstur mesh.";
+
+function partImageAsset(doc: ProjectDoc, { attachment }: Slot): Asset | undefined {
+  if (attachment.kind === "sequence") return undefined;
+  return doc.assets.find((asset) => asset.id === attachment.assetId);
+}
+
+function meshTextureIds(doc: ProjectDoc): Set<string> {
+  const ids = new Set<string>();
+  for (const slot of doc.slots) {
+    if (slot.attachment.kind !== "mesh") continue;
+    ids.add(slot.attachment.assetId);
+    for (const { attachmentSwaps } of doc.clips) {
+      if (!attachmentSwaps || !Object.hasOwn(attachmentSwaps, slot.id)) continue;
+      for (const swap of attachmentSwaps[slot.id]!) ids.add(swap.assetId);
+    }
+  }
+  return ids;
+}
+
+function sliceEditRestriction(part: Slot, meshTextures: Set<string>): string | undefined {
+  if (part.attachment.kind === "mesh") return MESH_SLICE_MESSAGE;
+  if (part.attachment.kind === "sequence") return "Potong ulang dan perbaiki hanya tersedia untuk bagian sprite.";
+  return meshTextures.has(part.attachment.assetId) ? SHARED_MESH_TEXTURE_MESSAGE : undefined;
 }
 
 export interface SliceStudioProps {
@@ -57,7 +86,7 @@ export interface SliceStudioProps {
   endGesture: () => void;
   uploadAsset: (
     name: string,
-    dataBase64: string,
+    blob: Blob,
     mimeType: string,
   ) => Promise<{ blobKey: string; url: string }>;
   showNotice: (text: string) => void;
@@ -87,29 +116,6 @@ const SIDE_ESSENTIAL: PartRole[] = [
   "pahaDekat", "betisDekat", "pahaJauh", "betisJauh",
 ];
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      resolve(result.slice(result.indexOf(",") + 1));
-    };
-    reader.onerror = () => reject(new Error("Gagal membaca data gambar."));
-    reader.readAsDataURL(blob);
-  });
-}
-
-function canvasPngBase64(canvas: HTMLCanvasElement): Promise<string> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (!blob) {
-        reject(new Error("Gagal mengenkode PNG hasil potongan."));
-        return;
-      }
-      blobToBase64(blob).then(resolve, reject);
-    }, "image/png");
-  });
-}
 
 function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -148,7 +154,8 @@ interface DragState {
     | "lasso"
     | "vertex"
     | "poly-move"
-    | "paint";
+    | "paint"
+    | "ai-point";
   startScreen: Pt;
   startSrc: Pt;
   origRect?: SliceRect;
@@ -165,6 +172,7 @@ export function SliceStudio(props: SliceStudioProps) {
     () => doc.slots.filter((s) => s.sourceId),
     [doc.slots],
   );
+  const meshTextures = useMemo(() => meshTextureIds(doc), [doc]);
 
   const [tab, setTab] = useState<SliceTab>(props.initialTab);
   const [sourceId, setSourceId] = useState<string | null>(
@@ -207,6 +215,15 @@ export function SliceStudio(props: SliceStudioProps) {
   const [cursorSrc, setCursorSrc] = useState<Pt | null>(null);
   const [pointX, setPointX] = useState(400);
   const [pointY, setPointY] = useState(200);
+  const [aiModel, setAiModel] = useState<"idle" | "loading" | "ready">("idle");
+  const [aiModelError, setAiModelError] = useState("");
+  const [aiError, setAiError] = useState("");
+  const [aiCoordinates, setAiCoordinates] = useState({ x: "", y: "" });
+  const [aiPreview, setAiPreview] = useState<{
+    sourceId: string;
+    sourceKey: string;
+    cut: AssistedCut;
+  } | null>(null);
   const [canvasSize, setCanvasSize] = useState({ w: 800, h: 560 });
   const [drawTick, setDrawTick] = useState(0);
   const [sourceImg, setSourceImg] = useState<{
@@ -225,6 +242,8 @@ export function SliceStudio(props: SliceStudioProps) {
   const paintingRef = useRef(false);
   const commitChainRef = useRef<Promise<void>>(Promise.resolve());
   const initDoneRef = useRef(false);
+  const aiSegmenterRef = useRef<AssistedSegmenter | null>(null);
+  const aiLoadRef = useRef<Promise<AssistedSegmenter> | null>(null);
 
   const source: ArtworkSource | null =
     sources.find((s) => s.id === sourceId) ?? sources[sources.length - 1] ?? null;
@@ -234,12 +253,12 @@ export function SliceStudio(props: SliceStudioProps) {
   const partsOfSource = source ? parts.filter((p) => p.sourceId === source.id) : [];
   const repairPart: Slot | null =
     parts.find((p) => p.id === repairPartId) ?? partsOfSource[0] ?? parts[0] ?? null;
-  const repairAsset: Asset | null =
-    repairPart && repairPart.attachment.kind === "sprite"
-      ? (doc.assets.find(
-          (a) => a.id === (repairPart.attachment as { assetId: string }).assetId,
-        ) ?? null)
-      : null;
+  const repairAsset = repairPart ? partImageAsset(doc, repairPart) : undefined;
+  const repairRestriction = repairPart ? sliceEditRestriction(repairPart, meshTextures) : undefined;
+  const recutPart = recutPartId ? parts.find((part) => part.id === recutPartId) : undefined;
+  const recutRestriction = recutPart
+    ? sliceEditRestriction(recutPart, meshTextures)
+    : recutPartId ? "Bagian yang ingin dipotong ulang sudah tidak tersedia." : undefined;
 
   const srcW = sourceAsset?.width ?? 1;
   const srcH = sourceAsset?.height ?? 1;
@@ -264,10 +283,12 @@ export function SliceStudio(props: SliceStudioProps) {
   // ----- initial part (recut / repair) -------------------------------------
 
   const startRecut = (part: Slot) => {
-    const asset =
-      part.attachment.kind === "sprite"
-        ? doc.assets.find((a) => a.id === (part.attachment as { assetId: string }).assetId)
-        : undefined;
+    const restriction = sliceEditRestriction(part, meshTextures);
+    if (restriction) {
+      setError(restriction);
+      return;
+    }
+    const asset = partImageAsset(doc, part);
     setTab("potong");
     if (part.sourceId) setSourceId(part.sourceId);
     setRecutPartId(part.id);
@@ -275,17 +296,12 @@ export function SliceStudio(props: SliceStudioProps) {
     setPartName(part.name);
     setZoom(1);
     setPan({ x: 0, y: 0 });
-    if (asset?.slice?.kind === "polygon" && asset.slice.polygon) {
-      setCutTool("polygon");
-      setPolygon(asset.slice.polygon.map((p) => ({ ...p })));
-      setPolygonClosed(true);
-      setRect(null);
-    } else if (asset?.slice) {
-      setCutTool("kotak");
-      setRect({ ...asset.slice.rect });
-      setPolygon([]);
-      setPolygonClosed(false);
-    }
+    const slice = asset?.slice;
+    const savedPolygon = slice?.kind === "polygon" ? slice.polygon : undefined;
+    setCutTool(slice?.kind === "kotak" ? "kotak" : "polygon");
+    setRect(slice?.kind === "kotak" ? { ...slice.rect } : null);
+    setPolygon(savedPolygon?.map((p) => ({ ...p })) ?? []);
+    setPolygonClosed(!!savedPolygon);
     props.showNotice(
       `Potong ulang "${part.name}": sesuaikan seleksinya, lalu klik "Ganti bagian ini". Gambar sumbernya sama dan tidak berubah.`,
     );
@@ -335,11 +351,76 @@ export function SliceStudio(props: SliceStudioProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey, assetUrls]);
 
+  // ----- assisted segmentation (opt-in, local) -------------------------------
+
+  const currentAiCut =
+    aiPreview && aiPreview.sourceId === source?.id && aiPreview.sourceKey === sourceKey
+      ? aiPreview.cut
+      : null;
+  const aiPoint = { x: Number(aiCoordinates.x), y: Number(aiCoordinates.y) };
+  const validAiPoint =
+    aiCoordinates.x !== "" && aiCoordinates.y !== "" &&
+    Number.isInteger(aiPoint.x) && Number.isInteger(aiPoint.y) &&
+    aiPoint.x >= 0 && aiPoint.x < srcW && aiPoint.y >= 0 && aiPoint.y < srcH;
+
+  useEffect(() => () => {
+    aiLoadRef.current = null;
+    aiSegmenterRef.current?.close();
+    aiSegmenterRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    setAiCoordinates({ x: "", y: "" });
+    setAiPreview(null);
+    setAiError("");
+  }, [source?.id, sourceKey]);
+
+  const loadAiModel = async () => {
+    if (aiLoadRef.current || aiSegmenterRef.current) return;
+    setAiModelError("");
+    setAiModel("loading");
+    const loading = loadAssistedSegmenter();
+    aiLoadRef.current = loading;
+    try {
+      const segmenter = await loading;
+      if (aiLoadRef.current !== loading) {
+        segmenter.close();
+        return;
+      }
+      aiSegmenterRef.current = segmenter;
+      setAiModel("ready");
+    } catch {
+      if (aiLoadRef.current !== loading) return;
+      setAiModel("idle");
+      setAiModelError("Model AI gagal dimuat. Periksa koneksi internet dan dukungan WebAssembly browser, atau gunakan Kotak atau Polygon.");
+    } finally {
+      if (aiLoadRef.current === loading) aiLoadRef.current = null;
+    }
+  };
+
+  const previewAiCut = () => {
+    const segmenter = aiSegmenterRef.current;
+    if (!source || !segmenter || !validAiPoint || !sourceImg || sourceImg.key !== sourceKey || recutPartId) return;
+    setAiError("");
+    setAiPreview(null);
+    try {
+      const cut = segmenter.cutAt(sourceImg.img, aiPoint);
+      if (cut) {
+        setAiPreview({ sourceId: source.id, sourceKey, cut });
+      } else {
+        setAiError("Tidak ada bagian terlihat di titik itu. Pilih titik lain di dalam objek, atau gunakan Kotak atau Polygon.");
+      }
+    } catch {
+      setAiError("Pratinjau AI gagal dibuat di browser ini. Coba titik lain, atau gunakan Kotak atau Polygon.");
+    }
+  };
+
   // ----- repair working canvas ----------------------------------------------
 
   const repairKey = repairAsset
     ? `${repairAsset.id}:${repairAsset.blobKey ?? ""}:${repairAsset.width}x${repairAsset.height}`
     : "";
+  const canRepair = !repairRestriction && !!repairAsset?.slice && workingKeyRef.current === repairKey;
   useEffect(() => {
     if (!repairAsset?.blobKey || paintingRef.current) return;
     if (workingKeyRef.current === repairKey) return;
@@ -425,13 +506,7 @@ export function SliceStudio(props: SliceStudioProps) {
     if (showParts && tab === "potong") {
       ctx.font = "600 11px system-ui, sans-serif";
       for (const part of partsOfSource) {
-        const asset =
-          part.attachment.kind === "sprite"
-            ? doc.assets.find(
-                (a) => a.id === (part.attachment as { assetId: string }).assetId,
-              )
-            : undefined;
-        const slice = asset?.slice;
+        const slice = partImageAsset(doc, part)?.slice;
         if (!slice) continue;
         ctx.save();
         ctx.strokeStyle = "rgba(45,212,191,0.75)";
@@ -495,6 +570,30 @@ export function SliceStudio(props: SliceStudioProps) {
           ctx.lineWidth = 2;
         }
       }
+      if (cutTool === "ai") {
+        if (currentAiCut) {
+          const { rect: bounds, canvas: preview } = currentAiCut;
+          const { x, y } = srcToScreen(bounds);
+          const w = bounds.width * viewScale;
+          const h = bounds.height * viewScale;
+          ctx.fillStyle = "rgba(10,10,14,0.82)";
+          ctx.fillRect(origin.x, origin.y, imgW, imgH);
+          ctx.drawImage(preview, x, y, w, h);
+          ctx.strokeStyle = "#2dd4bf";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(x, y, w, h);
+        }
+        if (validAiPoint) {
+          const point = srcToScreen({ x: aiPoint.x + 0.5, y: aiPoint.y + 0.5 });
+          ctx.beginPath();
+          ctx.arc(point.x, point.y, 5, 0, Math.PI * 2);
+          ctx.fillStyle = "#2dd4bf";
+          ctx.fill();
+          ctx.strokeStyle = "#14161a";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
       if (cutTool === "polygon" && polygon.length > 0) {
         const pts = polygon.map(srcToScreen);
         if (polygonClosed && pts.length > 2) {
@@ -538,7 +637,7 @@ export function SliceStudio(props: SliceStudioProps) {
         x: slice.rect.x - slice.canvasOffsetX,
         y: slice.rect.y - slice.canvasOffsetY,
       });
-      if (working && workingKeyRef.current.startsWith(repairAsset.id)) {
+      if (working && workingKeyRef.current === repairKey) {
         ctx.drawImage(
           working,
           at.x,
@@ -554,7 +653,7 @@ export function SliceStudio(props: SliceStudioProps) {
       ctx.lineWidth = 1.6;
       ctx.strokeRect(a.x, a.y, slice.rect.width * viewScale, slice.rect.height * viewScale);
       ctx.restore();
-      if (cursorSrc) {
+      if (cursorSrc && canRepair) {
         const c = srcToScreen(cursorSrc);
         ctx.beginPath();
         ctx.arc(c.x, c.y, (brushSize / 2) * viewScale, 0, Math.PI * 2);
@@ -571,7 +670,8 @@ export function SliceStudio(props: SliceStudioProps) {
   }, [
     canvasSize, source, sourceAsset, sourceImg, sourceKey, tab, cutTool,
     rect, polygon, polygonClosed, cursorSrc, showParts, partsOfSource,
-    repairPart, repairAsset, brushSize, brushColor, repairTool, drawTick,
+    currentAiCut, validAiPoint, aiPoint.x, aiPoint.y,
+    repairPart, repairAsset, repairKey, canRepair, brushSize, brushColor, repairTool, drawTick,
     zoom, pan, doc.assets,
   ]);
 
@@ -635,10 +735,11 @@ export function SliceStudio(props: SliceStudioProps) {
     }
     setBusy(`Mengimpor ${file.name}…`);
     try {
+      await readImageFileDimensions(file);
       const url = URL.createObjectURL(file);
       const img = await loadImage(url).finally(() => URL.revokeObjectURL(url));
-      const { dataBase64 } = await fileToBase64(file);
-      const res = await props.uploadAsset(file.name, dataBase64, file.type);
+      validateImageDimensions({ width: img.naturalWidth, height: img.naturalHeight });
+      const res = await props.uploadAsset(file.name, file, file.type);
       adoptSource(
         file.name.replace(/\.[^.]+$/, ""),
         res.blobKey,
@@ -659,10 +760,11 @@ export function SliceStudio(props: SliceStudioProps) {
     try {
       const canvas =
         kind === "samping" ? makeWholeSideCharacterCanvas() : makeWholeCharacterCanvas();
-      const dataBase64 = await canvasPngBase64(canvas);
+      validateImageDimensions({ width: canvas.width, height: canvas.height });
+      const blob = await canvasToBlob(canvas);
       const res = await props.uploadAsset(
         kind === "samping" ? "karakter-samping-utuh-contoh.png" : "karakter-utuh-contoh.png",
-        dataBase64,
+        blob,
         "image/png",
       );
       adoptSource(
@@ -698,6 +800,8 @@ export function SliceStudio(props: SliceStudioProps) {
   // ----- create / replace a part ------------------------------------------------
 
   const selectionBBox = (): SliceRect | null => {
+    if (cutTool === "ai") return currentAiCut?.rect ?? null;
+    if (cutTool === "geser") return null;
     if (cutTool === "kotak") {
       if (!rect || rect.width < 4 || rect.height < 4) return null;
       return {
@@ -743,6 +847,14 @@ export function SliceStudio(props: SliceStudioProps) {
 
   const createPart = async () => {
     setError("");
+    if (recutRestriction) {
+      setError(recutRestriction);
+      return;
+    }
+    if (cutTool === "ai" && recutPartId) {
+      setError("Potong AI hanya untuk bagian baru. Gunakan Kotak atau Polygon untuk memotong ulang.");
+      return;
+    }
     if (!source || !sourceAsset) {
       setError("Impor gambar utuh dulu.");
       return;
@@ -750,13 +862,15 @@ export function SliceStudio(props: SliceStudioProps) {
     const bbox = selectionBBox();
     if (!bbox) {
       setError(
-        cutTool === "kotak"
-          ? "Seret di gambar untuk membuat kotak potongan yang cukup besar."
-          : "Buat polygon minimal 3 titik mengelilingi bagian tubuh, lalu tutup seleksinya.",
+        cutTool === "ai"
+          ? "Buat pratinjau masker AI sebelum menambahkan bagian."
+          : cutTool === "kotak"
+            ? "Seret di gambar untuk membuat kotak potongan yang cukup besar."
+            : "Buat polygon minimal 3 titik mengelilingi bagian tubuh, lalu tutup seleksinya.",
       );
       return;
     }
-    const canvas = cutCanvas(bbox);
+    const canvas = cutTool === "ai" ? currentAiCut?.canvas : cutCanvas(bbox);
     if (!canvas) {
       setError("Gambar sumber belum termuat. Tunggu sebentar, lalu coba lagi.");
       return;
@@ -767,8 +881,9 @@ export function SliceStudio(props: SliceStudioProps) {
       partsOfSource.some((p) => p.partRole === role && p.id !== recutPartId);
     setBusy(`Memotong "${name}"…`);
     try {
-      const dataBase64 = await canvasPngBase64(canvas);
-      const res = await props.uploadAsset(`${name}.png`, dataBase64, "image/png");
+      validateImageDimensions({ width: canvas.width, height: canvas.height });
+      const blob = await canvasToBlob(canvas);
+      const res = await props.uploadAsset(`${name}.png`, blob, "image/png");
       const simplifiedPolygon =
         cutTool === "polygon"
           ? polygon.filter(
@@ -779,7 +894,7 @@ export function SliceStudio(props: SliceStudioProps) {
           : undefined;
       const sliceMeta = {
         sourceId: source.id,
-        kind: cutTool === "polygon" ? ("polygon" as const) : ("kotak" as const),
+        kind: cutTool === "ai" ? ("mask" as const) : cutTool === "polygon" ? ("polygon" as const) : ("kotak" as const),
         rect: bbox,
         polygon: simplifiedPolygon,
         canvasOffsetX: 0,
@@ -796,10 +911,8 @@ export function SliceStudio(props: SliceStudioProps) {
         const targetId = recutPartId;
         props.updateDoc((draft) => {
           const slot = draft.slots.find((s) => s.id === targetId);
-          if (!slot || slot.attachment.kind !== "sprite") return;
-          const asset = draft.assets.find(
-            (a) => a.id === (slot.attachment as { assetId: string }).assetId,
-          );
+          if (!slot || sliceEditRestriction(slot, meshTextureIds(draft))) return;
+          const asset = partImageAsset(draft, slot);
           if (!asset) return;
           // Keep the joint where it was when the role is unchanged.
           let pivotX = info.pivot.x;
@@ -898,9 +1011,13 @@ export function SliceStudio(props: SliceStudioProps) {
             : `Bagian "${name}" (${info.label}) dibuat dan terdaftar persis di posisi asalnya. Lanjut potong bagian berikutnya.`,
         );
       }
-      setRect(null);
-      setPolygon([]);
-      setPolygonClosed(false);
+      if (cutTool === "ai") {
+        setAiPreview((preview) => preview?.cut === currentAiCut ? null : preview);
+      } else {
+        setRect(null);
+        setPolygon([]);
+        setPolygonClosed(false);
+      }
       // Suggest the next role that has not been cut yet.
       const doneRoles = new Set(
         partsOfSource.map((p) => p.partRole).filter(Boolean) as PartRole[],
@@ -929,7 +1046,7 @@ export function SliceStudio(props: SliceStudioProps) {
   const paintStamp = (srcPoint: Pt) => {
     const working = workingCanvasRef.current;
     const img = sourceImg?.key === sourceKey ? sourceImg.img : null;
-    if (!working || !repairAsset?.slice) return;
+    if (!working || !repairAsset?.slice || !canRepair) return;
     const ctx = working.getContext("2d");
     if (!ctx) return;
     const slice = repairAsset.slice;
@@ -978,6 +1095,7 @@ export function SliceStudio(props: SliceStudioProps) {
     adjust?: (draft: ProjectDoc, slot: Slot, asset: Asset) => void,
     doneMessage?: string,
   ) => {
+    if (!canRepair) return;
     const snapshot = document.createElement("canvas");
     snapshot.width = canvas.width;
     snapshot.height = canvas.height;
@@ -987,16 +1105,18 @@ export function SliceStudio(props: SliceStudioProps) {
     commitChainRef.current = commitChainRef.current.then(async () => {
       setBusy("Menyimpan perbaikan bagian…");
       try {
-        const dataBase64 = await canvasPngBase64(snapshot);
+        validateImageDimensions({ width: snapshot.width, height: snapshot.height });
+        const blob = await canvasToBlob(snapshot);
         const res = await props.uploadAsset(
           `${part.name}-perbaiki.png`,
-          dataBase64,
+          blob,
           "image/png",
         );
         props.updateDoc((draft) => {
           const slot = draft.slots.find((s) => s.id === partId);
-          const target = draft.assets.find((a) => a.id === assetId);
-          if (!slot || !target) return;
+          if (!slot || sliceEditRestriction(slot, meshTextureIds(draft))) return;
+          const target = partImageAsset(draft, slot);
+          if (!target || target.id !== assetId) return;
           target.blobKey = res.blobKey;
           target.width = snapshot.width;
           target.height = snapshot.height;
@@ -1015,7 +1135,7 @@ export function SliceStudio(props: SliceStudioProps) {
 
   const expandRepairCanvas = () => {
     const working = workingCanvasRef.current;
-    if (!working || !repairPart || !repairAsset?.slice) return;
+    if (!working || !repairPart || !repairAsset?.slice || !canRepair) return;
     const margin = Math.round(Math.max(working.width, working.height) * 0.35);
     const canvas = document.createElement("canvas");
     canvas.width = working.width + margin * 2;
@@ -1042,10 +1162,8 @@ export function SliceStudio(props: SliceStudioProps) {
   };
 
   const resetRepairFromSource = () => {
-    if (!repairPart || !repairAsset?.slice) return;
+    if (!repairPart || !repairAsset?.slice || !canRepair || repairAsset.slice.kind === "mask") return;
     const slice = repairAsset.slice;
-    const savedTool = cutTool;
-    const savedPolygon = polygon;
     const canvas = (() => {
       const img = sourceImg?.key === sourceKey ? sourceImg.img : null;
       if (!img) return null;
@@ -1072,8 +1190,6 @@ export function SliceStudio(props: SliceStudioProps) {
       );
       return c;
     })();
-    void savedTool;
-    void savedPolygon;
     if (!canvas) {
       setError("Gambar sumber belum termuat.");
       return;
@@ -1245,8 +1361,8 @@ export function SliceStudio(props: SliceStudioProps) {
     }
 
     if (tab === "perbaiki") {
-      if (!repairPart || !repairAsset?.slice) {
-        setError("Pilih bagian hasil potongan dulu untuk diperbaiki.");
+      if (!canRepair) {
+        setError(repairRestriction ?? "Pilih bagian hasil potongan dengan gambar yang sudah termuat.");
         return;
       }
       if (repairTool === "ambil") {
@@ -1256,6 +1372,13 @@ export function SliceStudio(props: SliceStudioProps) {
       paintingRef.current = true;
       paintSegment(src, src);
       dragRef.current = { kind: "paint", startScreen: screen, startSrc: src, lastSrc: src };
+      return;
+    }
+
+    if (cutTool === "ai") {
+      if (!recutPartId && e.button === 0) {
+        dragRef.current = { kind: "ai-point", startScreen: screen, startSrc: src };
+      }
       return;
     }
 
@@ -1431,6 +1554,16 @@ export function SliceStudio(props: SliceStudioProps) {
     if (pointersRef.current.size < 2) pinchRef.current = null;
     const drag = dragRef.current;
     dragRef.current = null;
+    if (drag?.kind === "ai-point" && e.type === "pointerup") {
+      const screen = eventScreen(e);
+      if (Math.hypot(screen.x - drag.startScreen.x, screen.y - drag.startScreen.y) > 8) return;
+      const src = screenToSrc(screen);
+      if (src.x >= 0 && src.x < srcW && src.y >= 0 && src.y < srcH) {
+        setAiCoordinates({ x: String(Math.floor(src.x)), y: String(Math.floor(src.y)) });
+        setAiPreview(null);
+        setAiError("");
+      }
+    }
     if (drag?.kind === "paint") {
       paintingRef.current = false;
       const working = workingCanvasRef.current;
@@ -1626,13 +1759,15 @@ export function SliceStudio(props: SliceStudioProps) {
             <p className="pointer-events-none absolute bottom-2 left-2 max-w-[92%] rounded-md bg-black/55 px-2 py-1 text-[11px] leading-snug text-white/90">
               {tab === "perbaiki"
                 ? "Seret untuk mengecat/menghapus pada bagian terpilih. Cubit dua jari atau roda mouse untuk zoom."
-                : cutTool === "kotak"
-                  ? "Seret membuat kotak; seret sudut untuk mengubah ukuran, seret tengah untuk memindah."
-                  : cutTool === "polygon"
-                    ? polygonClosed
-                      ? "Polygon tertutup. Seret titik untuk menyesuaikan, seret tengah untuk memindah, atau klik di luar untuk seleksi baru."
-                      : "Klik titik mengelilingi bagian tubuh, atau seret sebagai lasso. Klik titik pertama (hijau) / klik dua kali untuk menutup."
-                    : "Seret untuk menggeser tampilan. Cubit dua jari atau roda mouse untuk zoom."}
+                : cutTool === "ai"
+                  ? "Klik atau ketuk di dalam bagian yang ingin dipotong, lalu buat pratinjau masker AI."
+                  : cutTool === "kotak"
+                    ? "Seret membuat kotak; seret sudut untuk mengubah ukuran, seret tengah untuk memindah."
+                    : cutTool === "polygon"
+                      ? polygonClosed
+                        ? "Polygon tertutup. Seret titik untuk menyesuaikan, seret tengah untuk memindah, atau klik di luar untuk seleksi baru."
+                        : "Klik titik mengelilingi bagian tubuh, atau seret sebagai lasso. Klik titik pertama (hijau) / klik dua kali untuk menutup."
+                      : "Seret untuk menggeser tampilan. Cubit dua jari atau roda mouse untuk zoom."}
             </p>
           )}
         </section>
@@ -1644,7 +1779,7 @@ export function SliceStudio(props: SliceStudioProps) {
         >
           <ol className="rounded-xl bg-[var(--surface-2)] p-3 text-xs leading-relaxed text-[var(--dim)]">
             <li><strong className="text-[var(--text)]">1.</strong> Impor satu gambar karakter utuh.</li>
-            <li><strong className="text-[var(--text)]">2.</strong> Potong tiap bagian (kotak/polygon) dan beri peran.</li>
+            <li><strong className="text-[var(--text)]">2.</strong> Potong tiap bagian (Kotak, Polygon, atau Potong AI) dan beri peran.</li>
             <li><strong className="text-[var(--text)]">3.</strong> Klik "Buat rig dari bagian".</li>
             <li><strong className="text-[var(--text)]">4.</strong> Terapkan clip preset, putar di stage.</li>
             <li><strong className="text-[var(--text)]">5.</strong> Export PNG sequence dari toolbar stage.</li>
@@ -1764,8 +1899,7 @@ export function SliceStudio(props: SliceStudioProps) {
               </h3>
               {recutPartId && (
                 <div className="rounded-lg border border-[var(--teal)] bg-[var(--teal)]/10 p-2.5 text-xs">
-                  Mode potong ulang: hasil potongan akan menggantikan bagian
-                  yang dipilih, bone dan posisinya dipertahankan.
+                  {recutRestriction ?? "Mode potong ulang: hasil potongan akan menggantikan bagian yang dipilih, bone dan posisinya dipertahankan."}
                   <button
                     type="button"
                     onClick={() => setRecutPartId(null)}
@@ -1775,7 +1909,7 @@ export function SliceStudio(props: SliceStudioProps) {
                   </button>
                 </div>
               )}
-              <div className="flex gap-1.5" role="group" aria-label="Alat potong">
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Alat potong">
                 <button type="button" aria-label="Alat crop kotak" aria-pressed={cutTool === "kotak"} onClick={() => setCutTool("kotak")} className={segBtn(cutTool === "kotak")}>
                   ▭ Kotak
                 </button>
@@ -1785,7 +1919,71 @@ export function SliceStudio(props: SliceStudioProps) {
                 <button type="button" aria-label="Alat geser tampilan" aria-pressed={cutTool === "geser"} onClick={() => setCutTool("geser")} className={segBtn(cutTool === "geser")}>
                   ✋ Geser
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={cutTool === "ai"}
+                  disabled={!!recutPartId}
+                  title={recutPartId ? "Potong AI hanya untuk bagian baru." : undefined}
+                  onClick={() => setCutTool("ai")}
+                  className={`${segBtn(cutTool === "ai")} disabled:opacity-40`}
+                >
+                  Potong AI
+                </button>
               </div>
+              {cutTool === "ai" && (
+                <fieldset className="flex flex-col gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5">
+                  <legend className="px-1 text-xs font-bold">Segmentasi dengan titik</legend>
+                  <p className="text-xs text-[var(--dim)]">
+                    Unduhan opsional: model MagicTouch (~31 MB) dari Google dan runtime MediaPipe dari jsDelivr.
+                    Gambar diproses di browser ini dan tidak diunggah.
+                  </p>
+                  {aiModel !== "ready" && (
+                    <button
+                      type="button"
+                      disabled={aiModel === "loading"}
+                      onClick={() => void loadAiModel()}
+                      className="min-h-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold disabled:opacity-40"
+                    >
+                      {aiModelError ? "Coba unduh model AI lagi" : "Unduh model AI"}
+                    </button>
+                  )}
+                  {aiModel === "loading" && <p role="status" className="text-xs">Mengunduh dan menyiapkan model AI…</p>}
+                  {aiModel === "ready" && <p role="status" className="text-xs">Model AI siap digunakan di browser.</p>}
+                  {aiModelError && <p role="alert" className="text-xs text-[var(--coral)]">{aiModelError}</p>}
+                  <p className="text-xs text-[var(--dim)]">
+                    Klik di dalam objek atau isi koordinat piksel gambar sumber, lalu periksa hasilnya sebelum membuat bagian baru.
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(["x", "y"] as const).map((axis) => (
+                      <label key={axis} className="flex flex-col gap-1 text-xs text-[var(--dim)]">
+                        Titik AI {axis.toUpperCase()}
+                        <input
+                          type="number"
+                          min={0}
+                          max={(axis === "x" ? srcW : srcH) - 1}
+                          step={1}
+                          value={aiCoordinates[axis]}
+                          onChange={(e) => {
+                            setAiCoordinates({ ...aiCoordinates, [axis]: e.target.value });
+                            setAiPreview(null);
+                            setAiError("");
+                          }}
+                          className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={aiModel !== "ready" || !validAiPoint || sourceImg?.key !== sourceKey || !!busy}
+                    onClick={previewAiCut}
+                    className="min-h-9 rounded-lg border border-[var(--teal)] px-3 text-sm font-semibold text-[var(--teal)] disabled:opacity-40"
+                  >
+                    Pratinjau masker AI
+                  </button>
+                  {aiError && <p role="alert" className="text-xs text-[var(--coral)]">{aiError}</p>}
+                </fieldset>
+              )}
               <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
                 <input
                   type="checkbox"
@@ -1870,15 +2068,21 @@ export function SliceStudio(props: SliceStudioProps) {
               </label>
 
               <p className="text-xs text-[var(--dim)]" role="status">
-                {cutTool === "kotak"
-                  ? rect && rect.width >= 4
-                    ? `Kotak ${Math.round(rect.width)}×${Math.round(rect.height)}px di (${Math.round(rect.x)}, ${Math.round(rect.y)}).`
-                    : "Belum ada kotak. Seret di gambar."
-                  : polygon.length === 0
-                    ? "Belum ada titik polygon. Klik mengelilingi bagian tubuh."
-                    : polygonClosed
-                      ? `Polygon tertutup, ${polygon.length} titik${bbox ? `, area ${bbox.width}×${bbox.height}px` : ""}. Hasilnya mask transparan mengikuti bentuk polygon.`
-                      : `${polygon.length} titik. Tutup polygon untuk menyelesaikan seleksi.`}
+                {cutTool === "ai"
+                  ? bbox
+                    ? `Pratinjau masker AI ${bbox.width}×${bbox.height}px siap. Konfirmasi untuk membuat PNG transparan sebagai bagian baru.`
+                    : `Pilih titik di dalam gambar (X: 0–${srcW - 1}, Y: 0–${srcH - 1}).`
+                  : cutTool === "kotak"
+                    ? rect && rect.width >= 4
+                      ? `Kotak ${Math.round(rect.width)}×${Math.round(rect.height)}px di (${Math.round(rect.x)}, ${Math.round(rect.y)}).`
+                      : "Belum ada kotak. Seret di gambar."
+                    : cutTool === "geser"
+                      ? "Pilih Kotak, Polygon, atau Potong AI untuk memotong."
+                      : polygon.length === 0
+                        ? "Belum ada titik polygon. Klik mengelilingi bagian tubuh."
+                        : polygonClosed
+                          ? `Polygon tertutup, ${polygon.length} titik${bbox ? `, area ${bbox.width}×${bbox.height}px` : ""}. Hasilnya mask transparan mengikuti bentuk polygon.`
+                          : `${polygon.length} titik. Tutup polygon untuk menyelesaikan seleksi.`}
               </p>
               {cutTool === "kotak" && (
                 <div className="grid grid-cols-4 gap-1.5">
@@ -1972,7 +2176,16 @@ export function SliceStudio(props: SliceStudioProps) {
                     {polygonClosed ? "Buka polygon" : "Hapus titik terakhir"}
                   </button>
                 )}
-                {(rect || polygon.length > 0) && (
+                {cutTool === "ai" && currentAiCut && (
+                  <button
+                    type="button"
+                    onClick={() => setAiPreview(null)}
+                    className="min-h-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm"
+                  >
+                    Batalkan pratinjau masker AI
+                  </button>
+                )}
+                {cutTool !== "ai" && (rect || polygon.length > 0) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1988,13 +2201,15 @@ export function SliceStudio(props: SliceStudioProps) {
               </div>
               <button
                 type="button"
-                disabled={!bbox || !!busy}
+                disabled={!bbox || !!busy || !!recutRestriction}
                 onClick={() => void createPart()}
                 className="rounded-xl bg-[var(--accent)] px-4 py-3 font-bold text-[var(--on-accent)] disabled:opacity-40"
               >
                 {recutPartId
-                  ? `Ganti bagian ini dengan potongan baru`
-                  : `Jadikan bagian: ${partName.trim() || partRoleInfo(role).label}`}
+                  ? "Ganti bagian ini dengan potongan baru"
+                  : cutTool === "ai"
+                    ? `Konfirmasi masker AI: ${partName.trim() || partRoleInfo(role).label}`
+                    : `Jadikan bagian: ${partName.trim() || partRoleInfo(role).label}`}
               </button>
             </section>
           )}
@@ -2039,71 +2254,79 @@ export function SliceStudio(props: SliceStudioProps) {
                       ))}
                     </select>
                   </label>
-                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="Alat perbaiki">
-                    <button type="button" aria-label="Alat penghapus tepi" aria-pressed={repairTool === "hapus"} onClick={() => setRepairTool("hapus")} className={segBtn(repairTool === "hapus")}>
-                      ⌫ Hapus
-                    </button>
-                    <button type="button" aria-label="Alat pulihkan piksel dari sumber" aria-pressed={repairTool === "pulihkan"} onClick={() => setRepairTool("pulihkan")} className={segBtn(repairTool === "pulihkan")}>
-                      ↺ Pulihkan
-                    </button>
-                    <button type="button" aria-label="Alat cat patch warna" aria-pressed={repairTool === "cat"} onClick={() => setRepairTool("cat")} className={segBtn(repairTool === "cat")}>
-                      🖌 Cat patch
-                    </button>
-                    <button type="button" aria-label="Alat ambil warna dari gambar" aria-pressed={repairTool === "ambil"} onClick={() => setRepairTool("ambil")} className={segBtn(repairTool === "ambil")}>
-                      💧 Ambil warna
-                    </button>
-                  </div>
-                  <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
-                    Ukuran kuas
-                    <input
-                      aria-label="Ukuran kuas perbaiki"
-                      type="range"
-                      min={6}
-                      max={160}
-                      step={2}
-                      value={brushSize}
-                      onChange={(e) => setBrushSize(Number(e.target.value))}
-                      className="flex-1 accent-[var(--accent)]"
-                    />
-                    <span className="font-mono">{brushSize}px</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
-                    Warna cat
-                    <input
-                      aria-label="Warna cat patch"
-                      type="color"
-                      value={brushColor}
-                      onChange={(e) => {
-                        setBrushColor(e.target.value);
-                        setRepairTool("cat");
-                      }}
-                      className="h-10 w-14 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1"
-                    />
-                    <span className="font-mono">{brushColor}</span>
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={expandRepairCanvas}
-                      disabled={!repairAsset?.slice || !!busy}
-                      className="min-h-9 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold disabled:opacity-40"
-                    >
-                      Perluas kanvas bagian
-                    </button>
-                    <button
-                      type="button"
-                      onClick={resetRepairFromSource}
-                      disabled={!repairAsset?.slice || !!busy}
-                      className="min-h-9 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold disabled:opacity-40"
-                    >
-                      Kembalikan dari sumber
-                    </button>
-                  </div>
-                  <p className="text-[11px] leading-relaxed text-[var(--dim)]">
-                    Perluas kanvas bila lubang patch berada di luar area
-                    potongan awal. Setiap sapuan tersimpan otomatis dan bisa
-                    di-undo (tombol Undo di atas / Ctrl+Z).
-                  </p>
+                  {repairRestriction && <p className="text-xs text-[var(--dim)]">{repairRestriction}</p>}
+                  <fieldset disabled={!canRepair} className="flex flex-col gap-3 disabled:opacity-50">
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Alat perbaiki">
+                      <button type="button" aria-label="Alat penghapus tepi" aria-pressed={repairTool === "hapus"} onClick={() => setRepairTool("hapus")} className={segBtn(repairTool === "hapus")}>
+                        ⌫ Hapus
+                      </button>
+                      <button type="button" aria-label="Alat pulihkan piksel dari sumber" aria-pressed={repairTool === "pulihkan"} onClick={() => setRepairTool("pulihkan")} className={segBtn(repairTool === "pulihkan")}>
+                        ↺ Pulihkan
+                      </button>
+                      <button type="button" aria-label="Alat cat patch warna" aria-pressed={repairTool === "cat"} onClick={() => setRepairTool("cat")} className={segBtn(repairTool === "cat")}>
+                        🖌 Cat patch
+                      </button>
+                      <button type="button" aria-label="Alat ambil warna dari gambar" aria-pressed={repairTool === "ambil"} onClick={() => setRepairTool("ambil")} className={segBtn(repairTool === "ambil")}>
+                        💧 Ambil warna
+                      </button>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                      Ukuran kuas
+                      <input
+                        aria-label="Ukuran kuas perbaiki"
+                        type="range"
+                        min={6}
+                        max={160}
+                        step={2}
+                        value={brushSize}
+                        onChange={(e) => setBrushSize(Number(e.target.value))}
+                        className="flex-1 accent-[var(--accent)]"
+                      />
+                      <span className="font-mono">{brushSize}px</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                      Warna cat
+                      <input
+                        aria-label="Warna cat patch"
+                        type="color"
+                        value={brushColor}
+                        onChange={(e) => {
+                          setBrushColor(e.target.value);
+                          setRepairTool("cat");
+                        }}
+                        className="h-10 w-14 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1"
+                      />
+                      <span className="font-mono">{brushColor}</span>
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={expandRepairCanvas}
+                        disabled={!!busy}
+                        className="min-h-9 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold disabled:opacity-40"
+                      >
+                        Perluas kanvas bagian
+                      </button>
+                      <button
+                        type="button"
+                        onClick={resetRepairFromSource}
+                        disabled={!!busy || repairAsset?.slice?.kind === "mask"}
+                        className="min-h-9 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold disabled:opacity-40"
+                      >
+                        Kembalikan dari sumber
+                      </button>
+                    </div>
+                    {repairAsset?.slice?.kind === "mask" && (
+                      <p className="text-[11px] text-[var(--dim)]">
+                        Masker AI tidak bisa dikembalikan dari sumber. Gunakan Undo untuk membatalkan perbaikan.
+                      </p>
+                    )}
+                    <p className="text-[11px] leading-relaxed text-[var(--dim)]">
+                      Perluas kanvas bila lubang patch berada di luar area
+                      potongan awal. Setiap sapuan tersimpan otomatis dan bisa
+                      di-undo (tombol Undo di atas / Ctrl+Z).
+                    </p>
+                  </fieldset>
                 </>
               )}
             </section>
@@ -2216,12 +2439,8 @@ export function SliceStudio(props: SliceStudioProps) {
               </p>
             )}
             {parts.map((part) => {
-              const asset =
-                part.attachment.kind === "sprite"
-                  ? doc.assets.find(
-                      (a) => a.id === (part.attachment as { assetId: string }).assetId,
-                    )
-                  : undefined;
+              const asset = partImageAsset(doc, part);
+              const editRestriction = sliceEditRestriction(part, meshTextures);
               const thumb = asset?.blobKey ? assetUrls[asset.blobKey] : null;
               const boneName = boneNameOf(part);
               return (
@@ -2287,20 +2506,24 @@ export function SliceStudio(props: SliceStudioProps) {
                       <button
                         type="button"
                         aria-label={`Perbaiki bagian ${part.name}`}
+                        disabled={!!editRestriction}
+                        title={editRestriction}
                         onClick={() => {
                           setRepairPartId(part.id);
                           if (part.sourceId) setSourceId(part.sourceId);
                           setTab("perbaiki");
                         }}
-                        className="min-h-8 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold"
+                        className="min-h-8 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold disabled:opacity-40"
                       >
                         Perbaiki
                       </button>
                       <button
                         type="button"
                         aria-label={`Potong ulang bagian ${part.name}`}
+                        disabled={!!editRestriction}
+                        title={editRestriction}
                         onClick={() => startRecut(part)}
-                        className="min-h-8 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold"
+                        className="min-h-8 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold disabled:opacity-40"
                       >
                         Potong ulang
                       </button>
@@ -2313,6 +2536,7 @@ export function SliceStudio(props: SliceStudioProps) {
                         Hapus
                       </button>
                     </div>
+                    {editRestriction && <p className="text-[11px] text-[var(--dim)]">{editRestriction}</p>}
                   </div>
                 </div>
               );
@@ -2321,7 +2545,8 @@ export function SliceStudio(props: SliceStudioProps) {
 
           <p className="text-[11px] leading-relaxed text-[var(--dim)]">
             Di luar MVP-1: segmentasi AI / auto-rigging, penghapus background
-            otomatis, mesh, IK, dan scene/kamera/audio. Potongan, patch, dan
+            otomatis, mesh, dan scene/kamera/audio. IK dua tulang tersedia
+            di stage dalam Mode Pose. Potongan, patch, dan
             rig tersimpan otomatis dan tetap utuh setelah refresh; export PNG
             sequence memakai evaluator yang sama dengan preview.
           </p>
