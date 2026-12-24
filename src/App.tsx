@@ -324,6 +324,8 @@ export function App() {
   const [stageSize, setStageSize] = useState({ w: 800, h: 600 });
   const [histVersion, setHistVersion] = useState(0);
   const [mobilePanel, setMobilePanel] = useState<"slot" | "inspector">("slot");
+  const [desktopPanel, setDesktopPanel] = useState<"scene" | "inspector" | null>(null);
+  const [timelineExpanded, setTimelineExpanded] = useState(false);
 
   const docRef = useRef<ProjectDoc | null>(null);
   const activeIdRef = useRef<string | null>(null);
@@ -334,8 +336,11 @@ export function App() {
   const gestureSnapshotRef = useRef<string | null>(null);
   const imagesRef = useRef<Map<string, { src: string; img: ImageSource }>>(new Map());
   const framePosRef = useRef(0);
+  const frameStateRef = useRef(frame);
+  const playingRef = useRef(playing);
   const dragRef = useRef<DragState | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawFrameRef = useRef<(frame: number) => void>(() => {});
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const inspectorRef = useRef<HTMLDivElement | null>(null);
   const partsInputRef = useRef<HTMLInputElement | null>(null);
@@ -349,6 +354,9 @@ export function App() {
   const resettingRef = useRef(false);
   const pendingSaveRef = useRef<Promise<unknown> | null>(null);
   const projectSwitchRef = useRef<ProjectSwitchController<LoadedProject> | null>(null);
+
+  frameStateRef.current = frame;
+  playingRef.current = playing;
 
   const clip: Clip | null = doc ? activeClip(doc) : null;
   const selectedSlot: Slot | null =
@@ -908,12 +916,19 @@ export function App() {
           framePosRef.current %= currentClip.duration;
         } else {
           framePosRef.current = currentClip.duration - 1;
+          drawFrameRef.current(framePosRef.current);
+          frameStateRef.current = currentClip.duration - 1;
           setFrameState(currentClip.duration - 1);
           setPlaying(false);
           return;
         }
       }
-      setFrameState(Math.floor(framePosRef.current));
+      drawFrameRef.current(framePosRef.current);
+      const displayFrame = Math.floor(framePosRef.current);
+      if (displayFrame !== frameStateRef.current) {
+        frameStateRef.current = displayFrame;
+        setFrameState(displayFrame);
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -988,92 +1003,97 @@ export function App() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.setTransform(dpr * stageScale, 0, 0, dpr * stageScale, 0, 0);
-    ctx.clearRect(0, 0, doc.width, doc.height);
-    drawScene(ctx, doc, frame, images, {
-      onionSkin: onionOn,
-      onionOpacity,
-      background: true,
-    });
+    const renderFrame = (frameToDraw: number) => {
+      ctx.clearRect(0, 0, doc.width, doc.height);
+      drawScene(ctx, doc, frameToDraw, images, {
+        onionSkin: onionOn && !playingRef.current,
+        onionOpacity,
+        background: true,
+      });
 
-    const bonePoses = boneWorldPoses(doc, clip, frame);
-    const unit = 1 / stageScale;
-    // When flipped, artwork is mirrored in drawScene; overlay geometry
-    // mirrors the same way (x -> width-x, rotation/scaleX negated).
-    const mirrorX = (x: number) => (doc.flipX ? doc.width - x : x);
-    const mirrorRot = (r: number) => (doc.flipX ? -r : r);
+      const bonePoses = boneWorldPoses(doc, clip, frameToDraw);
+      const unit = 1 / stageScale;
+      const mirrorX = (x: number) => (doc.flipX ? doc.width - x : x);
+      const mirrorRot = (r: number) => (doc.flipX ? -r : r);
 
-    // Selected slot outline + pivot handle.
-    if (selectedSlot) {
-      const world = slotWorld(selectedSlot, bonePoses);
-      const asset =
-        selectedSlot.attachment.kind === "sprite"
-          ? doc.assets.find((a) => a.id === effectiveSpriteAssetId(clip, selectedSlot, frame))
+      if (selectedSlot) {
+        const world = slotWorld(selectedSlot, bonePoses);
+        const asset = selectedSlot.attachment.kind === "sprite"
+          ? doc.assets.find((a) => a.id === effectiveSpriteAssetId(clip, selectedSlot, frameToDraw))
           : (() => {
               const frames = effectiveSequenceFrames(clip, selectedSlot) ?? [];
-              const hit = sequenceAt(frames, frame, true);
+              const hit = sequenceAt(frames, frameToDraw, true);
               return doc.assets.find((a) => a.id === (hit?.assetId ?? frames[0]?.assetId));
             })();
-      if (asset) {
+        if (asset) {
+          ctx.save();
+          ctx.translate(mirrorX(world.x), world.y);
+          ctx.rotate((mirrorRot(world.rotation) * Math.PI) / 180);
+          ctx.scale(doc.flipX ? -selectedSlot.scaleX : selectedSlot.scaleX, selectedSlot.scaleY);
+          ctx.strokeStyle = "#f5b83d";
+          ctx.lineWidth = 1.8 * unit;
+          ctx.setLineDash([7 * unit, 5 * unit]);
+          ctx.strokeRect(
+            -selectedSlot.pivotX * asset.width,
+            -selectedSlot.pivotY * asset.height,
+            asset.width,
+            asset.height,
+          );
+          ctx.restore();
+        }
         ctx.save();
-        ctx.translate(mirrorX(world.x), world.y);
-        ctx.rotate((mirrorRot(world.rotation) * Math.PI) / 180);
-        ctx.scale(doc.flipX ? -selectedSlot.scaleX : selectedSlot.scaleX, selectedSlot.scaleY);
         ctx.strokeStyle = "#f5b83d";
-        ctx.lineWidth = 1.8 * unit;
-        ctx.setLineDash([7 * unit, 5 * unit]);
-        ctx.strokeRect(
-          -selectedSlot.pivotX * asset.width,
-          -selectedSlot.pivotY * asset.height,
-          asset.width,
-          asset.height,
-        );
+        ctx.lineWidth = 2 * unit;
+        const r = 11 * unit;
+        ctx.beginPath();
+        ctx.arc(mirrorX(world.x), world.y, r * 0.55, 0, Math.PI * 2);
+        ctx.moveTo(mirrorX(world.x) - r, world.y);
+        ctx.lineTo(mirrorX(world.x) + r, world.y);
+        ctx.moveTo(mirrorX(world.x), world.y - r);
+        ctx.lineTo(mirrorX(world.x), world.y + r);
+        ctx.stroke();
         ctx.restore();
       }
-      // Pivot cross.
-      ctx.save();
-      ctx.strokeStyle = "#f5b83d";
-      ctx.lineWidth = 2 * unit;
-      const r = 11 * unit;
-      ctx.beginPath();
-      ctx.arc(mirrorX(world.x), world.y, r * 0.55, 0, Math.PI * 2);
-      ctx.moveTo(mirrorX(world.x) - r, world.y);
-      ctx.lineTo(mirrorX(world.x) + r, world.y);
-      ctx.moveTo(mirrorX(world.x), world.y - r);
-      ctx.lineTo(mirrorX(world.x), world.y + r);
-      ctx.stroke();
-      ctx.restore();
-    }
 
-    // Bone overlay.
-    if (showBones) {
-      ctx.save();
-      for (const bone of doc.bones) {
-        const pose = bonePoses.get(bone.id);
-        if (!pose) continue;
-        const end = rotatePoint(0, bone.length, mirrorRot(pose.rotation));
-        const isSelected = selection?.type === "bone" && selection.id === bone.id;
-        ctx.strokeStyle = isSelected ? "#f5b83d" : "rgba(45,212,191,0.85)";
-        ctx.fillStyle = isSelected ? "#f5b83d" : "#2dd4bf";
-        ctx.lineWidth = (isSelected ? 3.4 : 2.4) * unit;
-        ctx.beginPath();
-        ctx.moveTo(mirrorX(pose.x), pose.y);
-        ctx.lineTo(mirrorX(pose.x) + end.x, pose.y + end.y);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(mirrorX(pose.x), pose.y, (isSelected ? 7 : 5.5) * unit, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = "#14161a";
-        ctx.lineWidth = 1.4 * unit;
-        ctx.stroke();
-        if (isSelected) {
-          ctx.fillStyle = "#f5b83d";
-          ctx.font = `600 ${13 * unit}px system-ui, sans-serif`;
-          ctx.fillText(bone.name, mirrorX(pose.x) + 10 * unit, pose.y - 10 * unit);
+      if (showBones) {
+        ctx.save();
+        for (const bone of doc.bones) {
+          const pose = bonePoses.get(bone.id);
+          if (!pose) continue;
+          const end = rotatePoint(0, bone.length, mirrorRot(pose.rotation));
+          const isSelected = selection?.type === "bone" && selection.id === bone.id;
+          ctx.strokeStyle = isSelected ? "#f5b83d" : "rgba(45,212,191,0.85)";
+          ctx.fillStyle = isSelected ? "#f5b83d" : "#2dd4bf";
+          ctx.lineWidth = (isSelected ? 3.4 : 2.4) * unit;
+          ctx.beginPath();
+          ctx.moveTo(mirrorX(pose.x), pose.y);
+          ctx.lineTo(mirrorX(pose.x) + end.x, pose.y + end.y);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(mirrorX(pose.x), pose.y, (isSelected ? 7 : 5.5) * unit, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#14161a";
+          ctx.lineWidth = 1.4 * unit;
+          ctx.stroke();
+          if (isSelected) {
+            ctx.fillStyle = "#f5b83d";
+            ctx.font = `600 ${13 * unit}px system-ui, sans-serif`;
+            ctx.fillText(bone.name, mirrorX(pose.x) + 10 * unit, pose.y - 10 * unit);
+          }
         }
+        ctx.restore();
       }
-      ctx.restore();
-    }
-  }, [doc, clip, frame, images, stageScale, showBones, selection, selectedSlot, onionOn, onionOpacity]);
+    };
+    drawFrameRef.current = renderFrame;
+    renderFrame(frameStateRef.current);
+    return () => {
+      drawFrameRef.current = () => {};
+    };
+  }, [doc, clip, images, stageScale, showBones, selection, selectedSlot, onionOn, onionOpacity]);
+
+  useEffect(() => {
+    if (!playing) drawFrameRef.current(frame);
+  }, [frame, playing]);
 
   // ----- keyframe helpers ----------------------------------------------------
 
@@ -1094,7 +1114,7 @@ export function App() {
         x: local.x,
         y: local.y,
         rotation: local.rotation,
-        interp: "easeInOut",
+        interp: "smooth",
       };
       track.keys.push(existing);
       track.keys.sort((a, b) => a.frame - b.frame);
@@ -1167,6 +1187,7 @@ export function App() {
         const pose = bonePoses.get(bone.id) as { x: number; y: number; rotation: number };
         setSelection({ type: "bone", id: bone.id });
         setMobilePanel("inspector");
+        setDesktopPanel("inspector");
         beginGesture();
         dragRef.current = {
           kind: tool === "putar" ? "bone-rotate" : "bone-move",
@@ -1194,6 +1215,7 @@ export function App() {
       if (imgX >= 0 && imgX <= item.asset.width && imgY >= 0 && imgY <= item.asset.height) {
         setSelection({ type: "slot", id: item.slot.id });
         setMobilePanel("inspector");
+        setDesktopPanel("inspector");
         if (!item.slot.locked) {
           beginGesture();
           dragRef.current = {
@@ -2054,16 +2076,11 @@ export function App() {
       />
 
       {/* Top bar */}
-      <header className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2 pt-safe">
+      <header className="relative z-30 flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2 pt-safe shadow-[0_4px_20px_rgb(0_0_0/0.12)]">
         <div className="min-w-0 pr-1 leading-tight">
-          <h1 className="text-base font-bold whitespace-nowrap">
-            Pivora{" "}
-            <span className="hidden font-semibold text-[var(--dim)] md:inline">
-              — 2D Character Rigging Studio
-            </span>
-          </h1>
-          <p className="text-[11px] whitespace-nowrap text-[var(--accent)]">
-            Cut it. Rig it. Animate it frame by frame.
+          <h1 className="text-base font-bold whitespace-nowrap">Pivora</h1>
+          <p className="text-[10px] font-medium tracking-[0.14em] text-[var(--dim)] uppercase">
+            2D animation studio
           </p>
         </div>
         <select
@@ -2085,6 +2102,11 @@ export function App() {
         <ToolButton label="Proyek baru" onClick={() => setShowNewProject(true)}>
           <Icon d={ICONS.plus} /> Baru
         </ToolButton>
+        <details className="group relative">
+          <summary className="flex min-h-9 cursor-pointer list-none items-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-medium text-[var(--dim)] hover:text-[var(--text)]">
+            Lainnya <span className="ml-1 text-[10px]">▾</span>
+          </summary>
+          <div className="absolute left-0 top-full z-50 mt-2 flex min-w-44 flex-col gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
         <ToolButton
           label="Reset karakter contoh ke animasi semula"
           title="Pulihkan karakter contoh yang sedang dibuka (depan atau tampak samping) persis ke semula; dari proyek lain, kedua contoh dipulihkan. Proyek buatanmu tidak terpengaruh."
@@ -2155,6 +2177,8 @@ export function App() {
         >
           <Icon d={ICONS.trash} />
         </ToolButton>
+          </div>
+        </details>
         <span className="text-xs text-[var(--dim)]" role="status">
           {saveLabel}
         </span>
@@ -2178,6 +2202,7 @@ export function App() {
         </ToolButton>
 
         <div className="mx-1 hidden h-6 w-px bg-[var(--border)] sm:block" />
+        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--border)]/70 pt-2">
         <div className="flex overflow-hidden rounded-lg border border-[var(--border)]" role="group" aria-label="Mode editor">
           {(["rig", "pose"] as Mode[]).map((m) => (
             <button
@@ -2274,6 +2299,20 @@ export function App() {
               : " · depan"}
         </ToolButton>
 
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="hidden items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-1 lg:flex" role="group" aria-label="Panel workspace">
+          {(["scene", "inspector"] as const).map((panel) => (
+            <button
+              key={panel}
+              type="button"
+              aria-pressed={desktopPanel === panel}
+              onClick={() => setDesktopPanel((current) => current === panel ? null : panel)}
+              className={`min-h-8 rounded-lg px-3 text-xs font-semibold transition-colors ${desktopPanel === panel ? "bg-[var(--surface-2)] text-[var(--text)] shadow-sm" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
+            >
+              {panel === "scene" ? "Objek" : "Inspector"}
+            </button>
+          ))}
+        </div>
         <div className="ml-auto flex gap-2">
           <ToolButton
             label="Pengaturan proyek dan perpustakaan clip preset Depan dan Samping"
@@ -2281,6 +2320,7 @@ export function App() {
             onClick={() => {
               setSelection(null);
               setMobilePanel("inspector");
+              setDesktopPanel("inspector");
               inspectorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
             }}
           >
@@ -2313,6 +2353,8 @@ export function App() {
             Export animasi
           </button>
         </div>
+        </div>
+        </div>
       </header>
 
       {/* Mobile panel switch */}
@@ -2336,12 +2378,22 @@ export function App() {
         </span>
       </div>
 
-      <main className="flex w-full min-w-0 flex-1 flex-col lg:grid lg:min-h-0 lg:grid-cols-[19rem_minmax(0,1fr)_20rem] lg:grid-rows-[minmax(0,1fr)_auto]">
+      <main
+        className="flex w-full min-w-0 flex-1 flex-col lg:grid lg:min-h-0 lg:grid-rows-[minmax(0,1fr)_auto]"
+        style={{
+          gridTemplateColumns: desktopPanel === "scene"
+            ? "18rem minmax(0, 1fr)"
+            : desktopPanel === "inspector"
+              ? "minmax(0, 1fr) 19rem"
+              : "minmax(0, 1fr)",
+        }}
+      >
         {/* Left panel */}
         <aside
-          className={`order-2 w-full min-w-0 flex-col gap-4 overflow-y-auto lg:h-full lg:min-h-0 border-[var(--border)] bg-[var(--surface)] p-3 lg:order-none lg:flex lg:w-auto lg:border-r ${
+          className={`order-3 w-full min-w-0 flex-col gap-4 overflow-y-auto border-[var(--border)] bg-[var(--surface)] p-3 lg:order-none lg:h-full lg:min-h-0 lg:w-auto lg:border-r ${
             mobilePanel === "slot" ? "flex" : "hidden"
-          }`}
+          } ${desktopPanel === "scene" ? "lg:flex" : "lg:hidden"}`}
+          style={{ gridColumn: 1, gridRow: 1 }}
           aria-label="Panel slot dan bone"
         >
           <section className="flex flex-col gap-2">
@@ -2411,6 +2463,7 @@ export function App() {
                     onClick={() => {
                       setSelection({ type: "slot", id: slot.id });
                       setMobilePanel("inspector");
+                      setDesktopPanel("inspector");
                     }}
                     className="min-w-0 flex-1 text-left"
                   >
@@ -2492,6 +2545,7 @@ export function App() {
                   onClick={() => {
                     setSelection({ type: "bone", id: bone.id });
                     setMobilePanel("inspector");
+                    setDesktopPanel("inspector");
                   }}
                   className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left ${
                     isSelected
@@ -2518,6 +2572,7 @@ export function App() {
         {/* Stage */}
         <section
           className="relative order-1 flex min-h-[46dvh] w-full min-w-0 flex-col bg-[var(--stage)] lg:order-none lg:min-h-0 lg:w-auto"
+          style={{ gridColumn: desktopPanel === "scene" ? 2 : 1, gridRow: 1 }}
           aria-label="Kanvas stage"
         >
           <div
@@ -2570,9 +2625,10 @@ export function App() {
         {/* Inspector */}
         <aside
           ref={inspectorRef}
-          className={`order-3 w-full min-w-0 flex-col gap-4 overflow-y-auto lg:h-full lg:min-h-0 border-[var(--border)] bg-[var(--surface)] p-3 lg:order-none lg:flex lg:w-auto lg:border-l ${
+          className={`order-3 w-full min-w-0 flex-col gap-4 overflow-y-auto border-[var(--border)] bg-[var(--surface)] p-3 lg:order-none lg:h-full lg:min-h-0 lg:w-auto lg:border-l ${
             mobilePanel === "inspector" ? "flex" : "hidden"
-          }`}
+          } ${desktopPanel === "inspector" ? "lg:flex" : "lg:hidden"}`}
+          style={{ gridColumn: 2, gridRow: 1 }}
           aria-label="Inspector"
         >
           {selectedSlot && (
@@ -2641,60 +2697,69 @@ export function App() {
 
         {/* Timeline */}
         <section
-          className="order-4 w-full min-w-0 border-t border-[var(--border)] bg-[var(--surface)] lg:col-span-3 lg:max-h-[44dvh] lg:w-auto lg:overflow-y-auto"
+          className="order-2 w-full min-w-0 border-t border-[var(--border)] bg-[var(--surface)] shadow-[0_-8px_24px_rgb(0_0_0/0.1)] lg:max-h-[38dvh] lg:w-auto lg:overflow-y-auto"
+          style={{ gridColumn: "1 / -1", gridRow: 2 }}
           aria-label="Timeline"
         >
-          <div
-            className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] px-3 py-2"
-            role="group"
-            aria-label="Pilih clip animasi"
-          >
-            <span className="mr-1 text-xs font-bold tracking-widest text-[var(--dim)] uppercase">
-              Clip
-            </span>
-            {doc.clips.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                aria-label={`Pilih clip ${c.name}`}
-                aria-pressed={c.id === clip.id}
-                title={`${c.name} · ${c.duration} frame · ${c.loop ? "loop" : "sekali jalan"}`}
-                onClick={() => {
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+            <div className="min-w-0">
+              <p className="text-[10px] font-semibold tracking-[0.16em] text-[var(--dim)] uppercase">Timeline animasi</p>
+              <p className="text-xs text-[var(--dim)]">Keyframe, exposure, dan beat</p>
+            </div>
+            <label className="flex min-w-48 flex-1 items-center gap-2 text-xs font-medium text-[var(--dim)] sm:flex-none">
+              Clip aktif
+              <select
+                aria-label="Pilih clip animasi"
+                value={clip.id}
+                onChange={(e) => {
+                  const id = e.target.value;
                   updateDoc((draft) => {
-                    draft.activeClipId = c.id;
+                    draft.activeClipId = id;
                   }, false);
                   framePosRef.current = 0;
                   setFrameState(0);
                   setPlaying(true);
                 }}
-                className={`min-h-9 rounded-lg border px-3 text-sm whitespace-nowrap ${
-                  c.id === clip.id
-                    ? "border-[var(--accent)] bg-[var(--accent)] font-bold text-[var(--on-accent)]"
-                    : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--dim)]"
-                }`}
+                className="min-h-9 min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 text-sm font-semibold text-[var(--text)] sm:w-64"
               >
-                {c.name}
-                <span className={c.id === clip.id ? "opacity-70" : "text-[var(--dim)]"}>
-                  {" "}· {c.duration}f
-                </span>
+                {doc.clips.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} · {c.duration} frame · {c.loop ? "loop" : "sekali jalan"}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-label={playing ? "Jeda" : "Putar"}
+                onClick={() => setPlaying((p) => !p)}
+                className="min-h-9 rounded-lg bg-[var(--accent)] px-4 text-sm font-bold text-[var(--on-accent)]"
+              >
+                {playing ? "❚❚ Jeda" : "▶ Putar"}
               </button>
-            ))}
+              <span className="min-w-24 font-mono text-xs text-[var(--dim)]" aria-label={`Frame ${frame} dari ${clip.duration}`}>
+                {String(frame).padStart(2, "0")} / {clip.duration - 1} · {(frame / doc.fps).toFixed(2)} dtk · {doc.fps} FPS
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-expanded={timelineExpanded}
+              aria-label={timelineExpanded ? "Ciutkan timeline" : "Buka timeline"}
+              onClick={() => setTimelineExpanded((expanded) => !expanded)}
+              className="min-h-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-medium text-[var(--dim)] hover:text-[var(--text)]"
+            >
+              {timelineExpanded ? "Ciutkan ↑" : "Buka timeline ↓"}
+            </button>
           </div>
-          <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+          {timelineExpanded && <>
+          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)]/70 px-3 py-2">
             <ToolButton label="Ke frame awal (stop)" onClick={() => { setPlaying(false); setFrame(0); }}>
               Awal
             </ToolButton>
             <ToolButton label="Frame sebelumnya" onClick={() => { setPlaying(false); setFrame(frame - 1); }}>
               ← Frame
             </ToolButton>
-            <button
-              type="button"
-              aria-label={playing ? "Jeda" : "Putar"}
-              onClick={() => setPlaying((p) => !p)}
-              className="min-h-9 rounded-lg bg-[var(--accent)] px-4 text-sm font-bold text-[var(--on-accent)]"
-            >
-              {playing ? "❚❚ Jeda" : "▶ Putar"}
-            </button>
             <ToolButton label="Frame berikutnya" onClick={() => { setPlaying(false); setFrame(frame + 1); }}>
               Frame →
             </ToolButton>
@@ -2705,12 +2770,6 @@ export function App() {
             >
               Loop
             </ToolButton>
-            <span className="font-mono text-sm" aria-label={`Frame ${frame} dari ${clip.duration}`}>
-              Frame {frame} / {clip.duration - 1}
-              <span className="text-[var(--dim)]">
-                {" "}· {(frame / doc.fps).toFixed(2)} dtk · {doc.fps} FPS
-              </span>
-            </span>
             <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
               Durasi clip
               <input
@@ -2811,7 +2870,6 @@ export function App() {
               </>
             )}
           </div>
-
           <div className="max-w-full overflow-x-auto pb-2">
             <div
               className="relative min-w-max px-3"
@@ -2910,6 +2968,8 @@ export function App() {
                             setPlaying(false);
                             setFrame(k.frame);
                             setSelection({ type: "bone", id: bone.id });
+                            setMobilePanel("inspector");
+                            setDesktopPanel("inspector");
                             setMode("pose");
                           }}
                           className={`absolute top-1/2 h-3.5 min-h-0 w-3.5 -translate-x-1/2 -translate-y-1/2 rotate-45 border ${
@@ -2972,6 +3032,7 @@ export function App() {
                             setFrame(block.start);
                             setSelection({ type: "slot", id: slot.id });
                             setMobilePanel("inspector");
+                            setDesktopPanel("inspector");
                           }}
                           className={`absolute top-0.5 h-5 overflow-hidden rounded border text-[10px] font-semibold ${
                             block.repeat
@@ -2998,6 +3059,7 @@ export function App() {
               )}
             </div>
           </div>
+          </>}
         </section>
       </main>
 
@@ -3091,6 +3153,17 @@ export function App() {
               dicampur dalam satu clip — seperti wajah contoh yang menempel di
               bone kepala.
             </p>
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-3">
+              <p className="mb-2">Saat diputar, pose tulang di preview dihitung di antara frame proyek agar geraknya lebih halus; exposure gambar dan hasil export tetap mengikuti FPS proyek. Keyframe baru dan preset baru memakai Smooth, sedangkan pilihan interpolasi yang sudah tersimpan tetap dipertahankan.</p>
+              <strong className="text-[var(--text)]">Panduan keyframe agar gerak lebih natural</strong>
+              <ol className="mt-2 list-decimal space-y-1.5 pl-5">
+                <li>Mulai dengan pose kunci yang jelas: kontak, turun, passing, naik untuk berjalan; antisipasi, aksi, lalu recovery untuk gerak sekali jalan.</li>
+                <li>Atur timing dulu: beri waktu singkat pada kontak/aksi dan lebih banyak waktu pada gerak ayun atau recovery. Jarak frame yang berbeda membentuk akselerasi dan deselerasi.</li>
+                <li>Pakai interpolasi <strong className="text-[var(--text)]">Smooth</strong> untuk lintasan berulang dan pose yang harus mengalir. Pakai <strong className="text-[var(--text)]">Ease in-out</strong> bila karakter memang berhenti di pose itu, <strong className="text-[var(--text)]">Linear</strong> untuk laju konstan, dan <strong className="text-[var(--text)]">Step</strong> untuk pergantian mendadak.</li>
+                <li>Tambahkan overlap: pinggul memimpin, dada dan kepala menyusul; tangan/kaki bergerak berlawanan saat berjalan. Jaga telapak kaki tetap di tempat saat fase kontak agar tidak meluncur.</li>
+                <li>Uji loop di batas awal/akhir. Pastikan pose menyambung, pivot berada di sendi, bagian gambar sedikit tumpang tindih, dan siluet tetap terbaca saat bergerak.</li>
+              </ol>
+            </div>
             <ol className="list-decimal space-y-1.5 pl-5">
               <li>Impor potongan gambar (bagian tubuh) dan/atau urutan frame.</li>
               <li>Pilih slot, atur pivot dengan alat Pivot (drag titik kuning) atau angka persen di inspector.</li>
@@ -3098,7 +3171,7 @@ export function App() {
               <li>Mode Rig mengubah rest pose. Mode Pose: drag bone di kanvas untuk membuat keyframe di frame aktif; alat Putar untuk rotasi.</li>
               <li>Atur exposure tiap gambar urutan: on 1s (1 frame), on 2s (2 frame), atau hold. Onion skin membantu melihat frame sebelum/sesudah.</li>
               <li>Tambah penanda beat untuk sinkronisasi suara nanti.</li>
-              <li>Export PNG sequence transparan atau spritesheet + JSON. Hasilnya identik dengan preview karena memakai evaluator yang sama — siap ditempel ke video.</li>
+              <li>Export PNG sequence transparan atau spritesheet + JSON. Preview gerak tulang di antara frame saat diputar; exposure gambar dan frame hasil export tetap mengikuti FPS proyek.</li>
             </ol>
             <p>
               Proyek tersimpan otomatis di browser ini (IndexedDB,
@@ -4109,7 +4182,8 @@ function BoneInspector({
               }}
               className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-2 text-sm text-[var(--text)]"
             >
-              <option value="easeInOut">Ease in-out (halus)</option>
+              <option value="smooth">Smooth (kurva natural)</option>
+              <option value="easeInOut">Ease in-out (berhenti di tiap key)</option>
               <option value="linear">Linear</option>
               <option value="step">Step (tahan, lalu lompat)</option>
             </select>

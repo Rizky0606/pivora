@@ -33,9 +33,10 @@ The editor UI is currently in Indonesian; this README is in English.
 - **Rigging** — bone hierarchy with rest pose kept separate from the
   animated pose, slot attachment to bones, pivot editing (drag or numeric),
   visibility/lock, undo/redo.
-- **Animation** — integer-frame timeline, keyframes with linear / ease /
-  step interpolation, beat markers for later sound sync, scheduled image
-  swaps (e.g. open hand ↔ fist per beat), playback with looping.
+- **Animation** — integer-frame timeline, keyframes with smooth / linear /
+  ease / step interpolation, beat markers for later sound sync, scheduled image
+  swaps (e.g. open hand ↔ fist per beat), playback with looping. Preview
+  bone poses interpolate between frames; exposures and exports stay frame-based.
 - **Built-in sample characters** (procedurally drawn, no image files):
   - Front-facing sample and a side-view (profile) sample facing right,
     with a **Balik arah** (flip direction) button to face left — preview
@@ -53,9 +54,9 @@ The editor UI is currently in Indonesian; this README is in English.
 - **Canvas presets** — 1920×1080, 1080×1920, and 1024×1024 at 24 or 30 FPS,
   ready for landscape or vertical video.
 - **Export for animated video** — transparent PNG sequence (ZIP, sequential
-  frame names) or spritesheet + JSON metadata. Export renders through the
-  exact same evaluator as the preview, so exported frames match the
-  preview frame-for-frame. These are rendered animation assets, not editable
+  frame names) or spritesheet + JSON metadata. Preview samples bone poses
+  between frames during playback; image exposures and exported frames stay
+  on the project FPS. These are rendered animation assets, not editable
   project backups.
 - **Portable project backups** — download the active project and its imported
   image assets as a versioned `.animproj` archive, then import it as a new
@@ -128,11 +129,21 @@ pivora/
 └── tsconfig.json
 ```
 
+### Keyframing for natural motion
+
+- Block clear poses first: contact, down, passing, and up for a walk; anticipation, action, and recovery for a one-shot.
+- New keyframes and built-in presets default to **Smooth**. Existing saved interpolation choices are preserved.
+- Set timing before adding detail. Shorten contact/action beats and lengthen swings or recovery; uneven frame spacing creates acceleration and deceleration.
+- Use **Smooth** interpolation for flowing arcs and cyclic motion, **Ease in-out** when a pose should settle, **Linear** for constant speed, and **Step** for a held pose or abrupt change.
+- Add overlap and counter-motion: hips lead, chest/head follow; arms counter-swing against the same-side leg. Keep planted feet fixed during contact to avoid sliding.
+- Check the loop boundary, joint pivots, part overlap, and silhouette at playback speed. Use more keys only where the motion changes direction or timing.
+
 The animation model is `Bone → Slot → Attachment`, where an attachment is
-either a single sprite (cut-out part) or a frame sequence. Time is
+either a single sprite (cut-out part) or a frame sequence. Export time is
 canonical integer frames; rotations are degrees in the document. Preview
-and export both render through `evaluate()` + `drawScene()` in
-`src/model.ts`.
+and export share `evaluate()` + `drawScene()` in `src/model.ts`; playback
+samples bone poses at fractional frames, while exposures and exports stay
+discrete.
 
 ## Known limitations
 

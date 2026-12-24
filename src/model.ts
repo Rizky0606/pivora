@@ -5,11 +5,10 @@
 // with per-frame exposure durations). Rest pose lives on the bones;
 // animated pose lives in clip keyframes and never writes back to rest.
 //
-// Time is canonical integer frames. Rotations are degrees in the document.
-// Preview and export both render through evaluate() + drawScene(), so the
-// exported frames match the preview frame-for-frame.
+// Export time is canonical integer frames. Playback preview may sample bone
+// poses between frames; frame-based exposures and exports remain discrete.
 
-export type Interp = "linear" | "easeInOut" | "step";
+export type Interp = "linear" | "easeInOut" | "smooth" | "step";
 
 export interface Asset {
   id: string;
@@ -250,14 +249,80 @@ export interface LocalPose {
   rotation: number;
 }
 
-function applyInterp(interp: Interp, t: number): number {
-  if (interp === "step") return 0;
-  if (interp === "easeInOut") return t * t * (3 - 2 * t);
-  return t;
-}
-
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
+}
+
+function monotoneTangent(
+  segmentSlope: number,
+  adjacentSlope: number,
+  span: number,
+  distance: number,
+): number {
+  if (distance <= 0 || segmentSlope * adjacentSlope <= 0) return 0;
+  const firstWeight = 2 * span + distance;
+  const secondWeight = span + 2 * distance;
+  return (firstWeight + secondWeight)
+    / (firstWeight / adjacentSlope + secondWeight / segmentSlope);
+}
+
+function interpolateValue(
+  a: number,
+  b: number,
+  t: number,
+  interp: Interp,
+  span: number,
+  previous?: number,
+  previousDistance = 0,
+  next?: number,
+  nextDistance = 0,
+): number {
+  if (interp === "step") return a;
+  if (interp === "linear") return lerp(a, b, t);
+  if (interp === "easeInOut") return lerp(a, b, t * t * (3 - 2 * t));
+  if (span <= 0) return a;
+
+  const slope = (b - a) / span;
+  const startTangent = previous === undefined
+    ? 0
+    : monotoneTangent(
+        slope,
+        (a - previous) / previousDistance,
+        span,
+        previousDistance,
+      );
+  const endTangent = next === undefined
+    ? 0
+    : monotoneTangent(
+        slope,
+        (next - b) / nextDistance,
+        span,
+        nextDistance,
+      );
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const value = (2 * t3 - 3 * t2 + 1) * a
+    + (t3 - 2 * t2 + t) * span * startTangent
+    + (-2 * t3 + 3 * t2) * b
+    + (t3 - t2) * span * endTangent;
+  return Math.min(Math.max(value, Math.min(a, b)), Math.max(a, b));
+}
+
+function interpolatePose(
+  a: Keyframe,
+  b: Keyframe,
+  t: number,
+  span: number,
+  previous?: Keyframe,
+  previousDistance = 0,
+  next?: Keyframe,
+  nextDistance = 0,
+): LocalPose {
+  return {
+    x: interpolateValue(a.x, b.x, t, a.interp, span, previous?.x, previousDistance, next?.x, nextDistance),
+    y: interpolateValue(a.y, b.y, t, a.interp, span, previous?.y, previousDistance, next?.y, nextDistance),
+    rotation: interpolateValue(a.rotation, b.rotation, t, a.interp, span, previous?.rotation, previousDistance, next?.rotation, nextDistance),
+  };
 }
 
 /** Local pose of a bone at a frame: keyframed value, else rest pose. */
@@ -271,7 +336,13 @@ export function boneLocalAt(
 }
 
 function boneLocalAtTrack(clip: Clip, bone: Bone, frame: number, track: BoneTrack | undefined): LocalPose {
-  const keys = track ? [...track.keys].sort((a, b) => a.frame - b.frame) : [];
+  let keys = track?.keys ?? [];
+  for (let i = 1; i < keys.length; i += 1) {
+    if ((keys[i - 1] as Keyframe).frame > (keys[i] as Keyframe).frame) {
+      keys = [...keys].sort((a, b) => a.frame - b.frame);
+      break;
+    }
+  }
   if (keys.length === 0) {
     return { x: bone.restX, y: bone.restY, rotation: bone.restRotation };
   }
@@ -280,42 +351,54 @@ function boneLocalAtTrack(clip: Clip, bone: Bone, frame: number, track: BoneTrac
   if (keys.length === 1 || frame === first.frame) {
     return { x: first.x, y: first.y, rotation: first.rotation };
   }
-  if (frame < first.frame) {
-    if (!clip.loop) return { x: first.x, y: first.y, rotation: first.rotation };
-    // Wrap segment: last key (previous loop) -> first key.
-    const span = clip.duration - last.frame + first.frame;
-    const t = span > 0 ? (frame + clip.duration - last.frame) / span : 0;
-    const e = applyInterp(last.interp, Math.min(1, Math.max(0, t)));
-    return {
-      x: lerp(last.x, first.x, e),
-      y: lerp(last.y, first.y, e),
-      rotation: lerp(last.rotation, first.rotation, e),
-    };
-  }
-  if (frame >= last.frame) {
-    if (!clip.loop || frame === last.frame) {
-      return { x: last.x, y: last.y, rotation: last.rotation };
+  if (frame < first.frame || frame > last.frame) {
+    if (!clip.loop) {
+      const key = frame < first.frame ? first : last;
+      return { x: key.x, y: key.y, rotation: key.rotation };
     }
     const span = clip.duration - last.frame + first.frame;
-    const t = span > 0 ? (frame - last.frame) / span : 0;
-    const e = applyInterp(last.interp, Math.min(1, Math.max(0, t)));
-    return {
-      x: lerp(last.x, first.x, e),
-      y: lerp(last.y, first.y, e),
-      rotation: lerp(last.rotation, first.rotation, e),
-    };
+    const wrappedFrame = frame < first.frame ? frame + clip.duration : frame;
+    const previous = keys.length > 2 ? keys[keys.length - 2] : first;
+    const next = keys.length > 2 ? keys[1] : last;
+    const previousDistance = keys.length > 2
+      ? last.frame - (previous as Keyframe).frame
+      : clip.duration + last.frame - first.frame;
+    const nextDistance = keys.length > 2
+      ? (next as Keyframe).frame - first.frame
+      : clip.duration + last.frame - first.frame;
+    return interpolatePose(
+      last,
+      first,
+      span > 0 ? Math.min(1, Math.max(0, (wrappedFrame - last.frame) / span)) : 0,
+      span,
+      previous,
+      previousDistance,
+      next,
+      nextDistance,
+    );
   }
   for (let i = 0; i < keys.length - 1; i += 1) {
     const a = keys[i] as Keyframe;
     const b = keys[i + 1] as Keyframe;
     if (frame >= a.frame && frame < b.frame) {
-      const t = (frame - a.frame) / (b.frame - a.frame);
-      const e = applyInterp(a.interp, t);
-      return {
-        x: lerp(a.x, b.x, e),
-        y: lerp(a.y, b.y, e),
-        rotation: lerp(a.rotation, b.rotation, e),
-      };
+      const span = b.frame - a.frame;
+      const previous = i > 0
+        ? keys[i - 1]
+        : clip.loop ? last : undefined;
+      const next = i + 2 < keys.length
+        ? keys[i + 2]
+        : clip.loop ? first : undefined;
+      const loopSpan = clip.duration - last.frame + first.frame;
+      return interpolatePose(
+        a,
+        b,
+        (frame - a.frame) / span,
+        span,
+        previous,
+        i > 0 ? a.frame - (previous as Keyframe).frame : loopSpan,
+        next,
+        i + 2 < keys.length ? (next as Keyframe).frame - b.frame : loopSpan,
+      );
     }
   }
   return { x: last.x, y: last.y, rotation: last.rotation };
@@ -695,20 +778,19 @@ function jointCap(
   ctx.stroke();
 }
 
-const INK = "#263238";
-const SKIN = "#f2c094";
-const SHIRT = "#0e7c86";
-const SHIRT_DARK = "#0a5c64";
-const PANTS = "#3d5a80";
-const PANTS_DARK = "#2e4460";
-const SHOE = "#c62828";
-const HAIR = "#4e342e";
-// Far-side (seberang) palette: same hues, darker, so near/far limbs read
-// apart in profile without needing outlines to do all the work.
-const SKIN_DARK = "#cf925f";
-const SHIRT_FAR = "#09545c";
-const PANTS_FAR = "#2b425f";
-const SHOE_FAR = "#8e1f1f";
+const INK = "#28243a";
+const SKIN = "#f1bd91";
+const SHIRT = "#5145d8";
+const SHIRT_DARK = "#392fa8";
+const PANTS = "#334155";
+const PANTS_DARK = "#202c3b";
+const SHOE = "#f27b45";
+const HAIR = "#312342";
+// Far-side palette uses the same jacket/trouser hues at lower luminance.
+const SKIN_DARK = "#ce9368";
+const SHIRT_FAR = "#3933a2";
+const PANTS_FAR = "#263244";
+const SHOE_FAR = "#bb5635";
 
 export const PROCEDURAL_SIZES: Record<string, { width: number; height: number }> = {
   // Limb canvases are sized around their joint pivot: e.g. armUpper's
@@ -956,19 +1038,46 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.lineWidth = 10;
       ctx.strokeStyle = SHIRT_DARK;
       ctx.stroke();
-      // chest pocket
+      // Bright center zip and pull-tab identify the new violet bomber jacket.
+      ctx.beginPath();
+      ctx.moveTo(w / 2, 56);
+      ctx.lineTo(w / 2, 190);
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = SHIRT_DARK;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(w / 2, 58);
+      ctx.lineTo(w / 2, 186);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = SHOE;
+      ctx.stroke();
+      roundedRect(ctx, w / 2 + 4, 76, 12, 20, 4);
+      ctx.fillStyle = SHOE;
+      ctx.fill();
+      // Chest pocket
       roundedRect(ctx, w / 2 - 34, 132, 68, 54, 10);
       ctx.fillStyle = SHIRT_DARK;
       ctx.fill();
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
       ctx.stroke();
-      // belt
-      ctx.fillStyle = "#f5b83d";
+      // Re-draw the zipper over the pocket so the center seam stays continuous.
+      ctx.beginPath();
+      ctx.moveTo(w / 2, 56);
+      ctx.lineTo(w / 2, 190);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = SHOE;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(w / 2, 158, 7, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff1e5";
+      ctx.fill();
+      // Orange belt echoes the jacket zipper and sneaker accents.
+      ctx.fillStyle = SHOE;
       ctx.fillRect(46, 196, w - 92, 28);
       ctx.strokeRect(46, 196, w - 92, 28);
       roundedRect(ctx, w / 2 - 20, 199, 40, 22, 5);
-      ctx.fillStyle = "#ffe082";
+      ctx.fillStyle = "#ffd1a1";
       ctx.fill();
       ctx.stroke();
       // pelvis / shorts covering both hip joints
@@ -1025,6 +1134,27 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.closePath();
       ctx.fillStyle = HAIR;
       ctx.fill();
+      ctx.stroke();
+      // A swept fringe gives the front and profile silhouettes one hairstyle.
+      ctx.beginPath();
+      ctx.moveTo(w / 2 - 92, 100);
+      ctx.quadraticCurveTo(w / 2 - 48, 70, w / 2 - 8, 88);
+      ctx.quadraticCurveTo(w / 2 + 34, 104, w / 2 + 98, 78);
+      ctx.quadraticCurveTo(w / 2 + 80, 112, w / 2 + 46, 116);
+      ctx.quadraticCurveTo(w / 2 + 18, 118, w / 2, 106);
+      ctx.quadraticCurveTo(w / 2 - 44, 128, w / 2 - 92, 100);
+      ctx.closePath();
+      ctx.fillStyle = HAIR;
+      ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      // Purple sheen, shared with the side-view hair.
+      ctx.beginPath();
+      ctx.moveTo(w / 2 - 66, 92);
+      ctx.quadraticCurveTo(w / 2 - 8, 76, w / 2 + 48, 94);
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = "#8e78eb";
       ctx.stroke();
       break;
     }
@@ -1171,6 +1301,17 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
           ctx.fill();
         }
       }
+      // Shared brows complement neutral, smiling, and winking expressions.
+      if (proceduralId !== "faceSemangat" && proceduralId !== "faceKaget") {
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = INK;
+        for (const s of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(w / 2 + s * (eyeDX - 16), eyeY - 31);
+          ctx.quadraticCurveTo(w / 2 + s * eyeDX, eyeY - 36, w / 2 + s * (eyeDX + 16), eyeY - 29);
+          ctx.stroke();
+        }
+      }
       if (proceduralId === "faceSemangat") {
         // Determined brows slanting down toward the nose.
         ctx.lineWidth = 8;
@@ -1193,7 +1334,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       for (const s of [-1, 1]) {
         ctx.beginPath();
         ctx.ellipse(w / 2 + s * 68, 156, 16, 10, 0, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(244,114,182,0.45)";
+        ctx.fillStyle = "rgba(240,145,115,0.42)";
         ctx.fill();
       }
       // mouth
@@ -1270,6 +1411,22 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.lineWidth = 5;
       ctx.strokeStyle = INK;
       ctx.stroke();
+      // Forward zipper and small chest pocket match the front-view bomber.
+      ctx.beginPath();
+      ctx.moveTo(112, 44);
+      ctx.quadraticCurveTo(142, 86, 140, 188);
+      ctx.lineWidth = 8;
+      ctx.strokeStyle = SHIRT_DARK;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(113, 48);
+      ctx.quadraticCurveTo(143, 94, 141, 186);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = SHOE;
+      ctx.stroke();
+      roundedRect(ctx, 116, 90, 12, 18, 4);
+      ctx.fillStyle = SHOE;
+      ctx.fill();
       // Shirt flap below the belt line: fills the waist when the chest
       // leans against the pelvis during run/punch poses.
       ctx.beginPath();
@@ -1280,8 +1437,8 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.closePath();
       ctx.fillStyle = SHIRT;
       ctx.fill();
-      // Belt.
-      ctx.fillStyle = "#f5b83d";
+      // Orange belt and zipper echo the front-view jacket details.
+      ctx.fillStyle = SHOE;
       ctx.fillRect(58, 192, 102, 24);
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
@@ -1358,6 +1515,25 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       roundedRect(ctx, 118, 84, 16, 44, 8);
       ctx.fillStyle = HAIR;
       ctx.fill();
+      // Swept fringe and violet sheen echo the front-view silhouette.
+      ctx.beginPath();
+      ctx.moveTo(162, 56);
+      ctx.quadraticCurveTo(128, 44, 112, 63);
+      ctx.quadraticCurveTo(86, 88, 56, 98);
+      ctx.quadraticCurveTo(66, 64, 85, 45);
+      ctx.quadraticCurveTo(130, 20, 162, 56);
+      ctx.closePath();
+      ctx.fillStyle = HAIR;
+      ctx.fill();
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = INK;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(138, 45);
+      ctx.quadraticCurveTo(116, 53, 89, 75);
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = "#8e78eb";
+      ctx.stroke();
       break;
     }
     case "sideArmUpper":
@@ -1536,10 +1712,19 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
         }
         ctx.stroke();
       }
+      // The wink expression needs a brow; other profiles already draw one above.
+      if (proceduralId === "faceSideKedip") {
+        ctx.beginPath();
+        ctx.moveTo(132, 85);
+        ctx.quadraticCurveTo(148, 76, 166, 83);
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = INK;
+        ctx.stroke();
+      }
       // Cheek.
       ctx.beginPath();
       ctx.ellipse(138, 150, 15, 10, 0, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(244,114,182,0.45)";
+      ctx.fillStyle = "rgba(240,145,115,0.42)";
       ctx.fill();
       // Mouth.
       ctx.strokeStyle = INK;
@@ -1595,7 +1780,7 @@ function proceduralAsset(id: string, name: string, proceduralId: string): Asset 
   };
 }
 
-function key(frame: number, x: number, y: number, rotation: number, interp: Interp = "easeInOut"): Keyframe {
+function key(frame: number, x: number, y: number, rotation: number, interp: Interp = "smooth"): Keyframe {
   return { id: uid("key"), frame, x, y, rotation, interp };
 }
 
@@ -2172,7 +2357,7 @@ export function buildPresetClip(
           bone.restX + dx * scale,
           bone.restY + dy * scale,
           bone.restRotation + rot,
-          interp ?? "easeInOut",
+          interp ?? "smooth",
         ),
       ),
     });
@@ -2491,11 +2676,10 @@ export function ensurePresetClips(draft: ProjectDoc): boolean {
 }
 
 /**
- * One-time upgrade of a stored front sample document to sampleVersion 4:
- * fingered open-hand/fist assets on their own hand bones, forearm ending
- * at the wrist, preset clips rebuilt with hand tracks and timed
- * open<->fist swaps. Runs only while the version/size is stale, so later
- * user edits are never overwritten. Other projects are untouched.
+ * One-time upgrade of the stored front sample's generated artwork and rig
+ * metadata to sampleVersion 4. Existing clip tracks are preserved so saved
+ * keyframes and interpolation choices are never overwritten. Other projects
+ * are untouched.
  */
 export function refreshSampleAssets(draft: ProjectDoc): boolean {
   const staleSize = draft.assets.some((a) => {
@@ -2596,34 +2780,6 @@ export function refreshSampleAssets(draft: ProjectDoc): boolean {
       }
     }
     if (slot.id === "slot-wajah") slot.y = -10 * scale;
-  }
-  // Preset keyframes were tuned against the redrawn parts; rebuild the
-  // preset clips present in the document (same one-time version bump).
-  const { roles, missing } = matchBoneRoles(draft);
-  const essential: BoneRole[] = [
-    "root", "pinggul", "dada", "kepala",
-    "lenganAtasKanan", "lenganAtasKiri", "kakiKanan", "kakiKiri",
-  ];
-  if (!essential.some((role) => missing.includes(role))) {
-    const faceSlot = draft.slots.find((slot) => slot.attachment.kind === "sequence") ?? null;
-    for (const spec of PRESET_CLIPS) {
-      const existing = draft.clips.find((c) => c.id === spec.id);
-      if (!existing) continue;
-      const rebuilt = buildPresetClip(spec, roles, {
-        faceSlotId: faceSlot?.id ?? null,
-        faceAssetIds: faceAssetIdsFor(draft, "depan"),
-        scale,
-        clipId: existing.id,
-        clipName: existing.name,
-        handTargets: handSwapTargets(draft, roles),
-      });
-      existing.duration = rebuilt.duration;
-      existing.loop = rebuilt.loop;
-      existing.tracks = rebuilt.tracks;
-      existing.markers = rebuilt.markers;
-      existing.sequenceOverrides = rebuilt.sequenceOverrides;
-      existing.attachmentSwaps = rebuilt.attachmentSwaps;
-    }
   }
   return true;
 }
@@ -4266,13 +4422,45 @@ export function makeWholeCharacterCanvas(): HTMLCanvasElement {
   ctx.closePath();
   ctx.fillStyle = SHIRT_DARK;
   ctx.fill();
+  // Bomber zipper, chest emblem, and orange hem match the rigged sample.
+  ctx.beginPath();
+  ctx.moveTo(400, 344);
+  ctx.lineTo(400, 574);
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = SHIRT_DARK;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(400, 346);
+  ctx.lineTo(400, 570);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = SHOE;
+  ctx.stroke();
+  roundedRect(ctx, 406, 370, 16, 26, 5);
+  ctx.fillStyle = SHOE;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(400, 482, 13, 0, Math.PI * 2);
+  ctx.fillStyle = SHOE;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(394, 482);
+  ctx.lineTo(406, 482);
+  ctx.moveTo(400, 476);
+  ctx.lineTo(400, 488);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#fff1e5";
+  ctx.stroke();
   roundedRect(ctx, 362, 452, 76, 62, 12);
   ctx.fillStyle = SHIRT_DARK;
   ctx.fill();
   ctx.lineWidth = 6;
   ctx.strokeStyle = INK;
   ctx.stroke();
-  ctx.fillStyle = "#f5b83d";
+  ctx.beginPath();
+  ctx.arc(400, 484, 13, 0, Math.PI * 2);
+  ctx.fillStyle = SHOE;
+  ctx.fill();
+  ctx.fillStyle = "#ffd1a1";
   ctx.fillRect(262, 574, 276, 34);
   ctx.strokeRect(262, 574, 276, 34);
 
@@ -4304,9 +4492,34 @@ export function makeWholeCharacterCanvas(): HTMLCanvasElement {
   ctx.fillStyle = HAIR;
   ctx.fill();
   ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(314, 174);
+  ctx.quadraticCurveTo(354, 140, 392, 162);
+  ctx.quadraticCurveTo(430, 178, 494, 150);
+  ctx.quadraticCurveTo(474, 192, 440, 198);
+  ctx.quadraticCurveTo(416, 198, 398, 184);
+  ctx.quadraticCurveTo(354, 204, 314, 174);
+  ctx.closePath();
+  ctx.fillStyle = HAIR;
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = INK;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(340, 164);
+  ctx.quadraticCurveTo(394, 150, 450, 166);
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = "#8e78eb";
+  ctx.stroke();
   // Face.
   ctx.fillStyle = INK;
   for (const s of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(400 + s * 60, 166);
+    ctx.quadraticCurveTo(400 + s * 44, 158, 400 + s * 28, 166);
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = INK;
+    ctx.stroke();
     ctx.beginPath();
     ctx.ellipse(400 + s * 44, 196, 11, 16, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -4317,10 +4530,16 @@ export function makeWholeCharacterCanvas(): HTMLCanvasElement {
     ctx.fillStyle = INK;
     ctx.beginPath();
     ctx.ellipse(400 + s * 72, 238, 17, 11, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(244,114,182,0.45)";
+    ctx.fillStyle = "rgba(240,145,115,0.42)";
     ctx.fill();
     ctx.fillStyle = INK;
   }
+  ctx.beginPath();
+  ctx.moveTo(400, 356);
+  ctx.lineTo(400, 564);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = SHOE;
+  ctx.stroke();
   ctx.beginPath();
   ctx.moveTo(404, 210);
   ctx.quadraticCurveTo(414, 226, 400, 230);
