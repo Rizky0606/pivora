@@ -267,7 +267,10 @@ export function boneLocalAt(
   bone: Bone,
   frame: number,
 ): LocalPose {
-  const track = clip.tracks.find((t) => t.boneId === bone.id);
+  return boneLocalAtTrack(clip, bone, frame, clip.tracks.find((track) => track.boneId === bone.id));
+}
+
+function boneLocalAtTrack(clip: Clip, bone: Bone, frame: number, track: BoneTrack | undefined): LocalPose {
   const keys = track ? [...track.keys].sort((a, b) => a.frame - b.frame) : [];
   if (keys.length === 0) {
     return { x: bone.restX, y: bone.restY, rotation: bone.restRotation };
@@ -338,6 +341,10 @@ export function boneWorldPoses(
   frame: number,
 ): Map<string, WorldPose> {
   const byId = new Map(doc.bones.map((b) => [b.id, b]));
+  const trackByBoneId = new Map<string, BoneTrack>();
+  for (const track of clip.tracks) {
+    if (!trackByBoneId.has(track.boneId)) trackByBoneId.set(track.boneId, track);
+  }
   const result = new Map<string, WorldPose>();
   const visiting = new Set<string>();
 
@@ -346,13 +353,13 @@ export function boneWorldPoses(
     if (cached) return cached;
     if (visiting.has(bone.id)) {
       // Hierarchy cycle guard: treat as root rather than recursing forever.
-      const local = boneLocalAt(doc, clip, bone, frame);
+      const local = boneLocalAtTrack(clip, bone, frame, trackByBoneId.get(bone.id));
       const pose = { x: local.x, y: local.y, rotation: local.rotation };
       result.set(bone.id, pose);
       return pose;
     }
     visiting.add(bone.id);
-    const local = boneLocalAt(doc, clip, bone, frame);
+    const local = boneLocalAtTrack(clip, bone, frame, trackByBoneId.get(bone.id));
     const parent = bone.parentId ? byId.get(bone.parentId) : undefined;
     let pose: WorldPose;
     if (!parent) {
@@ -614,87 +621,6 @@ export function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
       if (blob) resolve(blob);
       else reject(new Error("Gagal mengenkode PNG."));
     }, "image/png");
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Minimal ZIP writer (store method, no compression) for PNG sequences.
-// ---------------------------------------------------------------------------
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(data: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i += 1) {
-    crc = (CRC_TABLE[(crc ^ (data[i] as number)) & 0xff] as number) ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-export interface ZipEntry {
-  name: string;
-  data: Uint8Array;
-}
-
-export function makeZip(entries: ZipEntry[]): Blob {
-  const encoder = new TextEncoder();
-  const chunks: Uint8Array[] = [];
-  const central: Uint8Array[] = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const nameBytes = encoder.encode(entry.name);
-    const crc = crc32(entry.data);
-    const local = new DataView(new ArrayBuffer(30));
-    local.setUint32(0, 0x04034b50, true);
-    local.setUint16(4, 20, true);
-    local.setUint16(6, 0x0800, true); // UTF-8 filename flag
-    local.setUint16(8, 0, true); // store
-    local.setUint16(10, 0, true);
-    local.setUint16(12, 0x21, true); // 1980-01-01
-    local.setUint32(14, crc, true);
-    local.setUint32(18, entry.data.length, true);
-    local.setUint32(22, entry.data.length, true);
-    local.setUint16(26, nameBytes.length, true);
-    local.setUint16(28, 0, true);
-    chunks.push(new Uint8Array(local.buffer), nameBytes, entry.data);
-
-    const cen = new DataView(new ArrayBuffer(46));
-    cen.setUint32(0, 0x02014b50, true);
-    cen.setUint16(4, 20, true);
-    cen.setUint16(6, 20, true);
-    cen.setUint16(8, 0x0800, true);
-    cen.setUint16(10, 0, true);
-    cen.setUint16(12, 0, true);
-    cen.setUint16(14, 0x21, true);
-    cen.setUint32(16, crc, true);
-    cen.setUint32(20, entry.data.length, true);
-    cen.setUint32(24, entry.data.length, true);
-    cen.setUint16(28, nameBytes.length, true);
-    cen.setUint32(42, offset, true);
-    central.push(new Uint8Array(cen.buffer), nameBytes);
-
-    offset += 30 + nameBytes.length + entry.data.length;
-  }
-
-  const centralSize = central.reduce((sum, c) => sum + c.length, 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true);
-  end.setUint16(8, entries.length, true);
-  end.setUint16(10, entries.length, true);
-  end.setUint32(12, centralSize, true);
-  end.setUint32(16, offset, true);
-
-  return new Blob([...chunks, ...central, new Uint8Array(end.buffer)] as BlobPart[], {
-    type: "application/zip",
   });
 }
 

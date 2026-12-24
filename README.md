@@ -55,11 +55,15 @@ The editor UI is currently in Indonesian; this README is in English.
 - **Export for animated video** — transparent PNG sequence (ZIP, sequential
   frame names) or spritesheet + JSON metadata. Export renders through the
   exact same evaluator as the preview, so exported frames match the
-  preview frame-for-frame.
+  preview frame-for-frame. These are rendered animation assets, not editable
+  project backups.
+- **Portable project backups** — download the active project and its imported
+  image assets as a versioned `.animproj` archive, then import it as a new
+  copy. Import never overwrites an existing project.
 
 ## Getting started
 
-Requirements: Node.js 20 or newer and npm.
+Requirements: Node.js 22 or 24 and npm.
 
 ```bash
 npm install
@@ -92,8 +96,16 @@ images, and clips are stored in your browser's **IndexedDB** (see
 
 Autosave persists every edit, so work survives a refresh. Clearing the
 browser's site data deletes the projects, so export anything you want to
-keep. The sample characters are drawn procedurally in code
-(`src/model.ts`), so the repo ships no binary artwork.
+ keep. A versioned `.animproj` backup carries the editable project document
+ and its imported images; importing it creates a separate project copy and
+ does not replace the source or any existing project. PNG sequence and
+ spritesheet exports contain rendered animation frames only and are not
+project backups. Backups support up to 100 images, 10 MiB per image, 50 MiB
+of total uncompressed archive content, an 8 MiB project document, a 1 MiB
+manifest, and a 52 MiB input ZIP. Invalid or oversized archives are rejected
+without replacing existing projects. The sample characters are drawn
+procedurally in code (`src/model.ts`), so the repo ships
+no binary artwork.
 
 ## Project structure
 
@@ -109,6 +121,7 @@ pivora/
 │   ├── model.ts          # Domain model, animation evaluator, sample
 │   │                     #   characters, preset clips, PNG/ZIP export
 │   ├── api.ts            # IndexedDB storage (projects + image blobs)
+│   ├── projectArchive.ts # Versioned portable project archive import/export
 │   ├── platform.tsx      # Safe-area scrim + file-reading helpers
 │   └── theme.css         # Tailwind v4 theme tokens (dark editor UI)
 ├── vite.config.ts
@@ -129,7 +142,9 @@ and export both render through `evaluate()` + `drawScene()` in
   scene mode, camera, or audio yet; patching sliced artwork is manual
   painting, not automatic reconstruction.
 - No GIF/WebM export yet — export a transparent PNG sequence and composite
-  it with background, voice, and subtitles in your video pipeline.
+  it with background, voice, and subtitles in your video pipeline. PNG and
+  spritesheet exports are animation renders, not editable project backups;
+  use the versioned `.animproj` archive to preserve a project and its images.
 
 ## Copyright
 

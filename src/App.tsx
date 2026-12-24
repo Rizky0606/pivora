@@ -7,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim, fileToBase64 } from "./platform";
 import { api } from "./api";
 import {
@@ -33,7 +33,6 @@ import {
   refreshSampleAssets,
   evaluate,
   makeProceduralCanvas,
-  makeZip,
   partRoleInfo,
   presetCompatibility,
   renderFrameCanvas,
@@ -54,10 +53,41 @@ import {
   type Slot,
 } from "./model";
 import { SliceStudio } from "./SliceStudio";
+import {
+  blobKeysInSerializedDoc,
+  recordHistorySnapshot,
+  retainedBlobKeys,
+} from "./assetHistory";
+import {
+  createProjectSwitchController,
+  type ProjectSwitchController,
+} from "./projectSwitch";
+import { makeZip } from "./zip";
+import {
+  addExportArchiveEntry,
+  createExportArchiveLayout,
+  MAX_EXPORT_ARCHIVE_BYTES,
+  MAX_EXPORT_FRAME_COUNT,
+  MAX_RENDERED_FRAME_EDGE,
+  MAX_RENDERED_FRAME_RGBA_BYTES,
+  MAX_SPRITESHEET_DIMENSION,
+  MAX_SPRITESHEET_PIXEL_COUNT,
+  validateExportArchiveLayout,
+  validateExportFrameCount,
+  validateRenderedFrameDimensions,
+  validateSpritesheetDimensions,
+} from "./exportLimits";
 
 type Selection = { type: "slot" | "bone"; id: string } | null;
 type Mode = "rig" | "pose";
 type Tool = "geser" | "putar" | "pivot";
+type LoadedProject = {
+  id: string;
+  projectDoc: ProjectDoc;
+  urls: Record<string, string>;
+  savedSerialized?: string;
+  notice?: string;
+};
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const PX_PER_FRAME = 18;
@@ -311,11 +341,14 @@ export function App() {
   const partsInputRef = useRef<HTMLInputElement | null>(null);
   const seqInputRef = useRef<HTMLInputElement | null>(null);
   const appendSeqInputRef = useRef<HTMLInputElement | null>(null);
+  const projectArchiveInputRef = useRef<HTMLInputElement | null>(null);
+
   const noticeTimerRef = useRef<number | undefined>(undefined);
   /** While a sample reset is being confirmed/run, autosave must not fire:
       a late autosave of the edited sample could overwrite the restored one. */
   const resettingRef = useRef(false);
   const pendingSaveRef = useRef<Promise<unknown> | null>(null);
+  const projectSwitchRef = useRef<ProjectSwitchController<LoadedProject> | null>(null);
 
   const clip: Clip | null = doc ? activeClip(doc) : null;
   const selectedSlot: Slot | null =
@@ -345,13 +378,31 @@ export function App() {
     setFrameState(clamped);
   };
 
+  const cleanupDiscardedHistory = (discarded: readonly string[]) => {
+    const candidates = [...new Set(discarded.flatMap(blobKeysInSerializedDoc))];
+    if (!candidates.length) return;
+    const retained = retainedBlobKeys(
+      docRef.current ? JSON.stringify(docRef.current) : null,
+      pastRef.current,
+      futureRef.current,
+      gestureSnapshotRef.current,
+    );
+    void api.collectUnreferencedAssets({ blobKeys: candidates, retainedBlobKeys: retained })
+      .catch(() => undefined);
+  };
+
   /** Apply a document change; record=true pushes an undo step. */
   const applyDoc = (next: ProjectDoc, record = true) => {
     if (record && docRef.current) {
-      pastRef.current.push(JSON.stringify(docRef.current));
-      if (pastRef.current.length > 60) pastRef.current.shift();
-      futureRef.current = [];
+      const discarded = recordHistorySnapshot(
+        pastRef.current,
+        futureRef.current,
+        JSON.stringify(docRef.current),
+      );
       setHistVersion((v) => v + 1);
+      setDocBoth(next);
+      cleanupDiscardedHistory(discarded);
+      return;
     }
     setDocBoth(next);
   };
@@ -373,10 +424,9 @@ export function App() {
     const snapshot = gestureSnapshotRef.current;
     gestureSnapshotRef.current = null;
     if (snapshot && docRef.current && snapshot !== JSON.stringify(docRef.current)) {
-      pastRef.current.push(snapshot);
-      if (pastRef.current.length > 60) pastRef.current.shift();
-      futureRef.current = [];
+      const discarded = recordHistorySnapshot(pastRef.current, futureRef.current, snapshot);
       setHistVersion((v) => v + 1);
+      cleanupDiscardedHistory(discarded);
     }
   };
 
@@ -404,6 +454,12 @@ export function App() {
     urls: Record<string, string>,
     savedSerialized?: string,
   ) => {
+    const discarded = [
+      ...(docRef.current ? [JSON.stringify(docRef.current)] : []),
+      ...pastRef.current,
+      ...futureRef.current,
+      ...(gestureSnapshotRef.current ? [gestureSnapshotRef.current] : []),
+    ];
     activeIdRef.current = id;
     setActiveId(id);
     lastSavedRef.current = savedSerialized ?? JSON.stringify(projectDoc);
@@ -420,35 +476,95 @@ export function App() {
     setShowEmpty(false);
     setLoading(false);
     setPlaying(true);
+    cleanupDiscardedHistory(discarded);
   };
 
-  const openProject = async (id: string) => {
+  if (!projectSwitchRef.current) {
+    projectSwitchRef.current = createProjectSwitchController<ProjectDoc, LoadedProject>({
+      getCurrent: () => {
+        const currentId = activeIdRef.current;
+        const currentDoc = docRef.current;
+        return currentId && currentDoc
+          ? {
+              id: currentId,
+              name: currentDoc.name,
+              doc: currentDoc,
+              lastSavedSerialized: lastSavedRef.current,
+            }
+          : null;
+      },
+      saveProject: (args) => {
+        const pending = api.saveProject({
+          ...args,
+          retainedBlobKeys: retainedBlobKeys(
+            docRef.current ? JSON.stringify(docRef.current) : null,
+            pastRef.current,
+            futureRef.current,
+            gestureSnapshotRef.current,
+          ),
+        });
+        pendingSaveRef.current = pending;
+        return pending;
+      },
+      adoptProject: (loaded) => {
+        adoptProject(loaded.id, loaded.projectDoc, loaded.urls, loaded.savedSerialized);
+        if (loaded.notice) showNotice(loaded.notice);
+      },
+      onSaveStarted: () => setSaveState("saving"),
+      shouldAutosave: () => !resettingRef.current,
+      onSaved: ({ id, serialized }) => {
+        if (id !== activeIdRef.current) return;
+        lastSavedRef.current = serialized;
+        setSaveState((prev) =>
+          docRef.current && JSON.stringify(docRef.current) === serialized ? "saved" : prev,
+        );
+        setSavedAt(new Date().toLocaleTimeString("id-ID", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }));
+        void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      },
+      onAutosaveError: () => {
+        setSaveState("error");
+        showNotice("Autosave gagal. Periksa ruang penyimpanan browser, lalu ubah sesuatu untuk mencoba lagi.");
+      },
+    });
+  }
+
+  const openProject = async (id: string): Promise<boolean> => {
     setLoading(true);
-    try {
+    const loadProject = async (): Promise<LoadedProject> => {
       const res = await api.getProject({ id });
       const projectDoc = JSON.parse(res.doc) as ProjectDoc;
-      // Older stored sample projects predate the preset library: add the
-      // missing preset clips in place (user edits preserved) and let
-      // autosave persist the migration.
       if (id === SAMPLE_PROJECT_ID) {
         const addedClips = ensurePresetClips(projectDoc);
         const refreshedAssets = refreshSampleAssets(projectDoc);
         if (addedClips || refreshedAssets) {
-          adoptProject(res.id, projectDoc, res.assetUrls, res.doc);
-          showNotice(
-            addedClips
+          return {
+            id: res.id,
+            projectDoc,
+            urls: res.assetUrls,
+            savedSerialized: res.doc,
+            notice: addedClips
               ? "Clip preset baru ditambahkan ke karakter contoh: Diam, Berjalan, Berlari, Memukul, Melompat. Pilih lewat tab clip di atas timeline."
               : "Karakter contoh diperbarui: tangan sekarang berjari (terbuka/kepalan berganti per beat). Untuk berjalan/berlari seperti aslinya, buka proyek \"Karakter Contoh — Tampak Samping\" di daftar proyek.",
-          );
-          return;
+          };
         }
       }
-      adoptProject(res.id, projectDoc, res.assetUrls);
+      return { id: res.id, projectDoc, urls: res.assetUrls };
+    };
+    try {
+      const switched = await projectSwitchRef.current?.switchProject(loadProject);
+      if (!switched) setLoading(false);
+      return Boolean(switched);
     } catch (error) {
       setLoading(false);
+      setSaveState("error");
       showNotice(
         `Gagal membuka proyek: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
       );
+      return false;
     }
   };
 
@@ -465,7 +581,18 @@ export function App() {
       await openProject(id);
       return;
     }
-    adoptProject(id, projectDoc, {});
+    try {
+      await projectSwitchRef.current?.switchProject(async () => ({
+        id,
+        projectDoc,
+        urls: {},
+      }));
+    } catch (error) {
+      setSaveState("error");
+      showNotice(
+        `Proyek berhasil dibuat, tetapi gagal dibuka karena perubahan proyek aktif tidak bisa disimpan: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}. Proyek aktif tetap terbuka.`,
+      );
+    }
   };
 
   /**
@@ -499,6 +626,12 @@ export function App() {
           id: currentId,
           name: currentDoc.name,
           doc: JSON.stringify(currentDoc),
+          retainedBlobKeys: retainedBlobKeys(
+            JSON.stringify(currentDoc),
+            pastRef.current,
+            futureRef.current,
+            gestureSnapshotRef.current,
+          ),
         });
       }
       const targets: { id: string; doc: ProjectDoc }[] = [];
@@ -518,7 +651,17 @@ export function App() {
       for (const target of targets) {
         const serialized = JSON.stringify(target.doc);
         if (list.projects.some((p) => p.id === target.id)) {
-          await api.saveProject({ id: target.id, name: target.doc.name, doc: serialized });
+          await api.saveProject({
+            id: target.id,
+            name: target.doc.name,
+            doc: serialized,
+            retainedBlobKeys: retainedBlobKeys(
+              docRef.current ? JSON.stringify(docRef.current) : null,
+              pastRef.current,
+              futureRef.current,
+              gestureSnapshotRef.current,
+            ),
+          });
         } else {
           const created = await api.createProject({
             id: target.id,
@@ -526,7 +669,17 @@ export function App() {
             doc: serialized,
           });
           if (!created.created) {
-            await api.saveProject({ id: target.id, name: target.doc.name, doc: serialized });
+            await api.saveProject({
+              id: target.id,
+              name: target.doc.name,
+              doc: serialized,
+              retainedBlobKeys: retainedBlobKeys(
+                docRef.current ? JSON.stringify(docRef.current) : null,
+                pastRef.current,
+                futureRef.current,
+                gestureSnapshotRef.current,
+              ),
+            });
           }
         }
       }
@@ -555,6 +708,7 @@ export function App() {
   const askResetSample = () => {
     if (resettingSample) return;
     resettingRef.current = true;
+    projectSwitchRef.current?.cancelAutosave();
     const activeIdNow = activeIdRef.current;
     const kind: "depan" | "samping" | "keduanya" =
       activeIdNow === SIDE_SAMPLE_PROJECT_ID
@@ -669,18 +823,6 @@ export function App() {
 
   // ----- autosave ----------------------------------------------------------
 
-  const saveMutation = useMutation({
-    mutationFn: (args: { id: string; name: string; doc: string }) => {
-      const pending = api.saveProject(args);
-      pendingSaveRef.current = pending;
-      return pending;
-    },
-    onError: () => {
-      setSaveState("error");
-      showNotice("Autosave gagal. Periksa ruang penyimpanan browser, lalu ubah sesuatu untuk mencoba lagi.");
-    },
-  });
-
   useEffect(() => {
     if (!doc || !activeId) return;
     const serialized = JSON.stringify(doc);
@@ -689,34 +831,9 @@ export function App() {
       return;
     }
     setSaveState("dirty");
-    const timer = window.setTimeout(() => {
-      // A sample reset is being confirmed/run; it flushes or supersedes
-      // this save itself, and re-triggers autosave if cancelled/failed.
-      if (resettingRef.current) return;
-      setSaveState("saving");
-      saveMutation.mutate(
-        { id: activeId, name: doc.name, doc: serialized },
-        {
-          onSuccess: () => {
-            lastSavedRef.current = serialized;
-            setSaveState((prev) =>
-              docRef.current && JSON.stringify(docRef.current) === serialized
-                ? "saved"
-                : prev,
-            );
-            setSavedAt(
-              new Date().toLocaleTimeString("id-ID", {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-              }),
-            );
-            void queryClient.invalidateQueries({ queryKey: ["projects"] });
-          },
-        },
-      );
-    }, 900);
-    return () => window.clearTimeout(timer);
+    if (resettingRef.current) return;
+    projectSwitchRef.current?.scheduleAutosave();
+    return () => projectSwitchRef.current?.cancelAutosave();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc, activeId, autosaveTick]);
 
@@ -1476,7 +1593,11 @@ export function App() {
   const [exportEnd, setExportEnd] = useState(47);
   const [exportScale, setExportScale] = useState(1);
   const [exportBusy, setExportBusy] = useState("");
+  const [exportRunning, setExportRunning] = useState(false);
   const [exportError, setExportError] = useState("");
+  const exportRunRef = useRef<{ cancelled: boolean; cancel: () => void } | null>(null);
+  const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState<"export" | "import" | null>(null);
 
   const openExport = () => {
     if (clip) {
@@ -1487,30 +1608,167 @@ export function App() {
     setShowExport(true);
   };
 
+  const exportProjectArchive = async () => {
+    if (!activeId || archiveBusy) return;
+    const id = activeId;
+    const projectName = doc?.name ?? "proyek";
+    setArchiveBusy("export");
+    try {
+      await projectSwitchRef.current?.flushCurrent();
+      const archive = await api.exportProjectArchive({ id });
+      const filename = projectName.replace(/[^\w-]+/g, "_") || "proyek";
+      downloadBlob(archive, `${filename}.animproj`);
+      showNotice(`Cadangan proyek "${projectName}" berhasil diunduh.`);
+    } catch (error) {
+      showNotice(
+        `Gagal membuat cadangan proyek: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
+      );
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const importProjectArchive = async (file: File) => {
+    if (archiveBusy) return;
+    setArchiveBusy("import");
+    try {
+      try {
+        if (activeIdRef.current) {
+          await projectSwitchRef.current?.flushCurrent();
+        }
+      } catch (error) {
+        showNotice(
+          `Gagal menyimpan proyek aktif; cadangan tidak diimpor: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
+        );
+        return;
+      }
+
+      let imported: { id: string; name: string; doc: string };
+      try {
+        imported = await api.importProjectArchive({ file });
+      } catch (error) {
+        showNotice(
+          `Cadangan tidak diimpor: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
+        );
+        return;
+      }
+
+      try {
+        await queryClient.invalidateQueries({ queryKey: ["projects"] });
+      } catch {
+        // Opening by id does not depend on the project-list refresh succeeding.
+      }
+      const opened = await openProject(imported.id);
+      if (opened) {
+        showNotice(`Cadangan "${imported.name}" berhasil diimpor sebagai salinan baru dan dibuka.`);
+      } else {
+        showNotice(
+          `Salinan "${imported.name}" berhasil diimpor, tetapi tidak dapat dibuka. ${activeIdRef.current ? "Proyek aktif tetap terbuka dan tidak diubah." : "Tidak ada proyek yang diubah."}`,
+        );
+      }
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const onProjectArchiveSelected = (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = "";
+      return;
+    }
+    void importProjectArchive(file)
+      .catch((error: unknown) => {
+        showNotice(
+          `Gagal mengimpor cadangan: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
+        );
+      })
+      .finally(() => {
+        input.value = "";
+      });
+  };
+
   const exportFrames = async (
     kind: "png-sequence" | "spritesheet",
   ): Promise<void> => {
-    if (!doc || !clip) return;
+    if (!doc || !clip || exportRunRef.current) return;
     const start = Math.max(0, Math.min(exportStart, clip.duration - 1));
     const end = Math.max(start, Math.min(exportEnd, clip.duration - 1));
     const count = end - start + 1;
+    const entries: { name: string; data: Uint8Array }[] = [];
+    let sheet: HTMLCanvasElement | null = null;
+    let sheetBlob: Blob | null = null;
+    const checkCancelled = () => {
+      if (run.cancelled) throw new Error("Export dibatalkan.");
+    };
+    const releaseCanvas = (canvas: HTMLCanvasElement | null) => {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+    const run = {
+      cancelled: false,
+      cancel: () => {
+        run.cancelled = true;
+        entries.length = 0;
+        sheetBlob = null;
+        releaseCanvas(exportCanvasRef.current);
+        exportCanvasRef.current = null;
+      },
+    };
+    exportRunRef.current = run;
     setExportError("");
+    setExportRunning(true);
+    setExportBusy("Menyiapkan export…");
     try {
+      validateExportFrameCount(count);
+      checkCancelled();
+      const encoder = new TextEncoder();
       if (kind === "png-sequence") {
-        const entries: { name: string; data: Uint8Array }[] = [];
+        const frameWidth = Math.max(1, Math.round(doc.width * exportScale));
+        const frameHeight = Math.max(1, Math.round(doc.height * exportScale));
+        validateRenderedFrameDimensions(frameWidth, frameHeight);
+        let zipLayout = createExportArchiveLayout();
         for (let i = 0; i < count; i += 1) {
+          checkCancelled();
           setExportBusy(`Merender frame ${i + 1}/${count}…`);
           const canvas = renderFrameCanvas(doc, start + i, images, exportScale);
-          const blob = await canvasToBlob(canvas);
-          entries.push({
-            name: `frame_${String(i + 1).padStart(4, "0")}.png`,
-            data: new Uint8Array(await blob.arrayBuffer()),
-          });
-          if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
+          exportCanvasRef.current = canvas;
+          let blob: Blob | null = null;
+          try {
+            blob = await canvasToBlob(canvas);
+            checkCancelled();
+            const name = `frame_${String(i + 1).padStart(4, "0")}.png`;
+            const nameByteLength = encoder.encode(name).byteLength;
+            zipLayout = addExportArchiveEntry(zipLayout, { nameByteLength, dataLength: blob.size });
+            validateExportArchiveLayout(zipLayout);
+            checkCancelled();
+            releaseCanvas(canvas);
+            if (exportCanvasRef.current === canvas) exportCanvasRef.current = null;
+            const buffer = await blob.arrayBuffer();
+            if (run.cancelled) {
+              new Uint8Array(buffer).fill(0);
+              checkCancelled();
+            }
+            const data = new Uint8Array(buffer);
+            entries.push({ name, data });
+          } finally {
+            blob = null;
+            releaseCanvas(canvas);
+            if (exportCanvasRef.current === canvas) exportCanvasRef.current = null;
+          }
+          checkCancelled();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          checkCancelled();
         }
+        checkCancelled();
         setExportBusy("Mengemas ZIP…");
+        const archive = makeZip(entries);
+        checkCancelled();
         downloadBlob(
-          makeZip(entries),
+          archive,
           `${doc.name.replace(/[^\w-]+/g, "_")}-${clip.name.replace(/[^\w-]+/g, "_")}-png-sequence.zip`,
         );
         showNotice(
@@ -1519,38 +1777,47 @@ export function App() {
       } else {
         const cols = Math.ceil(Math.sqrt(count));
         const rows = Math.ceil(count / cols);
-        const maxDim = 8192;
-        const effScale = Math.min(
-          exportScale,
-          maxDim / (cols * doc.width),
-          maxDim / (rows * doc.height),
-        );
+        const effScale = exportScale;
         const cellW = Math.max(1, Math.round(doc.width * effScale));
         const cellH = Math.max(1, Math.round(doc.height * effScale));
-        const sheet = document.createElement("canvas");
-        sheet.width = cellW * cols;
-        sheet.height = cellH * rows;
+        validateRenderedFrameDimensions(cellW, cellH);
+        const sheetWidth = cellW * cols;
+        const sheetHeight = cellH * rows;
+        validateSpritesheetDimensions(sheetWidth, sheetHeight);
+        checkCancelled();
+        sheet = document.createElement("canvas");
+        exportCanvasRef.current = sheet;
+        sheet.width = sheetWidth;
+        sheet.height = sheetHeight;
         const ctx = sheet.getContext("2d");
         if (!ctx) throw new Error("Canvas 2D tidak tersedia.");
         const frameMeta: Record<string, unknown>[] = [];
         for (let i = 0; i < count; i += 1) {
+          checkCancelled();
           setExportBusy(`Merender frame ${i + 1}/${count}…`);
           const frameCanvas = renderFrameCanvas(doc, start + i, images, effScale);
-          const x = (i % cols) * cellW;
-          const y = Math.floor(i / cols) * cellH;
-          ctx.drawImage(frameCanvas, x, y);
-          frameMeta.push({
-            index: i,
-            timelineFrame: start + i,
-            file: `frame_${String(i + 1).padStart(4, "0")}.png`,
-            x,
-            y,
-            width: cellW,
-            height: cellH,
-            durationSeconds: 1 / doc.fps,
-          });
-          if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
+          try {
+            const x = (i % cols) * cellW;
+            const y = Math.floor(i / cols) * cellH;
+            ctx.drawImage(frameCanvas, x, y);
+            frameMeta.push({
+              index: i,
+              timelineFrame: start + i,
+              file: `frame_${String(i + 1).padStart(4, "0")}.png`,
+              x,
+              y,
+              width: cellW,
+              height: cellH,
+              durationSeconds: 1 / doc.fps,
+            });
+          } finally {
+            releaseCanvas(frameCanvas);
+          }
+          checkCancelled();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          checkCancelled();
         }
+        checkCancelled();
         const metadata = {
           project: doc.name,
           clip: clip.name,
@@ -1564,18 +1831,38 @@ export function App() {
           transparent: doc.background === null,
           frames: frameMeta,
         };
-        const sheetBlob = await canvasToBlob(sheet);
+        setExportBusy("Mengenkode spritesheet…");
+        sheetBlob = await canvasToBlob(sheet);
+        checkCancelled();
+        releaseCanvas(sheet);
+        if (exportCanvasRef.current === sheet) exportCanvasRef.current = null;
+        const metadataBytes = encoder.encode(JSON.stringify(metadata, null, 2));
+        const imageName = "spritesheet.png";
+        const metadataName = "spritesheet.json";
+        let archiveLayout = createExportArchiveLayout();
+        archiveLayout = addExportArchiveEntry(archiveLayout, {
+          nameByteLength: encoder.encode(imageName).byteLength,
+          dataLength: sheetBlob.size,
+        });
+        archiveLayout = addExportArchiveEntry(archiveLayout, {
+          nameByteLength: encoder.encode(metadataName).byteLength,
+          dataLength: metadataBytes.byteLength,
+        });
+        validateExportArchiveLayout(archiveLayout);
+        checkCancelled();
+        const sheetBuffer = await sheetBlob.arrayBuffer();
+        sheetBlob = null;
+        if (run.cancelled) {
+          new Uint8Array(sheetBuffer).fill(0);
+          checkCancelled();
+        }
+        const sheetData = new Uint8Array(sheetBuffer);
+        entries.push({ name: imageName, data: sheetData }, { name: metadataName, data: metadataBytes });
+        checkCancelled();
+        const archive = makeZip(entries);
+        checkCancelled();
         downloadBlob(
-          makeZip([
-            {
-              name: "spritesheet.png",
-              data: new Uint8Array(await sheetBlob.arrayBuffer()),
-            },
-            {
-              name: "spritesheet.json",
-              data: new TextEncoder().encode(JSON.stringify(metadata, null, 2)),
-            },
-          ]),
+          archive,
           `${doc.name.replace(/[^\w-]+/g, "_")}-${clip.name.replace(/[^\w-]+/g, "_")}-spritesheet.zip`,
         );
         showNotice(
@@ -1584,14 +1871,32 @@ export function App() {
       }
       setShowExport(false);
     } catch (error) {
-      setExportError(
-        error instanceof Error
-          ? `Export gagal: ${error.message}`
-          : "Export gagal karena kesalahan tidak dikenal.",
-      );
+      if (run.cancelled) {
+        setExportError("Export dibatalkan. Tidak ada file yang diunduh.");
+      } else {
+        setExportError(
+          error instanceof Error
+            ? `Export gagal: ${error.message}`
+            : "Export gagal karena kesalahan tidak dikenal.",
+        );
+      }
     } finally {
+      entries.length = 0;
+      sheetBlob = null;
+      releaseCanvas(sheet);
+      if (exportCanvasRef.current === sheet) exportCanvasRef.current = null;
+      if (exportRunRef.current === run) exportRunRef.current = null;
       setExportBusy("");
+      setExportRunning(false);
     }
+  };
+
+  const cancelExport = () => {
+    const run = exportRunRef.current;
+    if (!run || run.cancelled) return;
+    run.cancel();
+    setExportBusy("");
+    setExportError("Export dibatalkan. Tidak ada file yang diunduh.");
   };
 
   // ----- render --------------------------------------------------------------
@@ -1609,6 +1914,15 @@ export function App() {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] p-4 text-[var(--text)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <input
+          ref={projectArchiveInputRef}
+          type="file"
+          accept=".animproj,application/zip"
+          title="Maksimal 52 MiB"
+          className="hidden"
+          aria-label="Impor cadangan proyek animasi"
+          onChange={onProjectArchiveSelected}
+        />
         <div className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center">
           <h1 className="text-xl font-bold">Pivora — 2D Character Rigging Studio</h1>
           <p className="mt-1 text-sm font-medium text-[var(--accent)]">
@@ -1646,6 +1960,22 @@ export function App() {
               onClick={() => setShowNewProject(true)}
             >
               Buat proyek kosong
+            </button>
+            <button
+              type="button"
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 font-semibold opacity-50"
+              disabled
+              title="Buka proyek terlebih dahulu untuk membuat cadangan"
+            >
+              Cadangkan proyek (.animproj)
+            </button>
+            <button
+              type="button"
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 font-semibold disabled:opacity-50"
+              disabled={archiveBusy !== null}
+              onClick={() => projectArchiveInputRef.current?.click()}
+            >
+              {archiveBusy === "import" ? "Mengimpor cadangan…" : "Impor cadangan proyek (.animproj)"}
             </button>
           </div>
         </div>
@@ -1714,6 +2044,14 @@ export function App() {
         aria-label="Tambah gambar ke urutan frame"
         onChange={onFileInput("append-sequence")}
       />
+      <input
+        ref={projectArchiveInputRef}
+        type="file"
+        accept=".animproj,application/zip"
+        className="hidden"
+        aria-label="Impor cadangan proyek animasi"
+        onChange={onProjectArchiveSelected}
+      />
 
       {/* Top bar */}
       <header className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2 pt-safe">
@@ -1765,17 +2103,50 @@ export function App() {
               action: () => {
                 void (async () => {
                   if (!activeId) return;
-                  await api.deleteProject({ id: activeId });
-                  const res = await api.listProjects({});
-                  await queryClient.invalidateQueries({ queryKey: ["projects"] });
-                  const next = res.projects[0];
-                  if (next) void openProject(next.id);
-                  else {
+                  try {
+                    await projectSwitchRef.current?.flushCurrent();
+                  } catch (error) {
+                    setSaveState("error");
+                    showNotice(
+                      `Gagal menyimpan proyek aktif; proyek tidak dihapus: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
+                    );
+                    return;
+                  }
+                  try {
+                    await api.deleteProject({
+                      id: activeId,
+                      retainedBlobKeys: retainedBlobKeys(
+                        docRef.current ? JSON.stringify(docRef.current) : null,
+                        pastRef.current,
+                        futureRef.current,
+                        gestureSnapshotRef.current,
+                      ),
+                    });
+                    const res = await api.listProjects({});
+                    await queryClient.invalidateQueries({ queryKey: ["projects"] });
+                    const next = res.projects[0];
+                    const discarded = [
+                      ...(docRef.current ? [JSON.stringify(docRef.current)] : []),
+                      ...pastRef.current,
+                      ...futureRef.current,
+                      ...(gestureSnapshotRef.current ? [gestureSnapshotRef.current] : []),
+                    ];
                     activeIdRef.current = null;
                     setActiveId(null);
+                    pastRef.current = [];
+                    futureRef.current = [];
+                    gestureSnapshotRef.current = null;
                     setDocBoth(null);
-                    setShowEmpty(true);
-                    setPlaying(false);
+                    cleanupDiscardedHistory(discarded);
+                    if (next) void openProject(next.id);
+                    else {
+                      setShowEmpty(true);
+                      setPlaying(false);
+                    }
+                  } catch (error) {
+                    showNotice(
+                      `Gagal menghapus proyek: ${error instanceof Error ? error.message : "kesalahan tidak dikenal"}`,
+                    );
                   }
                 })();
               },
@@ -1918,12 +2289,28 @@ export function App() {
           <ToolButton label="Bantuan cara pakai" onClick={() => setShowHelp(true)}>
             Bantuan
           </ToolButton>
+          <ToolButton
+            label="Ekspor cadangan proyek yang bisa diedit"
+            title="Unduh proyek aktif beserta gambarnya sebagai file .animproj, bukan hasil render animasi"
+            onClick={() => void exportProjectArchive()}
+            disabled={archiveBusy !== null}
+          >
+            {archiveBusy === "export" ? "Mencadangkan…" : "Cadangkan proyek"}
+          </ToolButton>
+          <ToolButton
+            label="Impor cadangan proyek sebagai salinan baru"
+            title="Pilih file .animproj maksimal 52 MiB; diimpor sebagai proyek baru tanpa menimpa proyek yang ada"
+            onClick={() => projectArchiveInputRef.current?.click()}
+            disabled={archiveBusy !== null}
+          >
+            {archiveBusy === "import" ? "Mengimpor…" : "Impor cadangan"}
+          </ToolButton>
           <button
             type="button"
             onClick={openExport}
             className="min-h-9 rounded-lg bg-[var(--accent)] px-4 text-sm font-bold text-[var(--on-accent)]"
           >
-            Export
+            Export animasi
           </button>
         </div>
       </header>
@@ -2814,7 +3201,7 @@ export function App() {
       )}
 
       {showExport && (
-        <Modal title="Export animasi" onClose={() => !exportBusy && setShowExport(false)}>
+        <Modal title="Export animasi" onClose={() => !exportRunRef.current && setShowExport(false)}>
           <div className="flex flex-col gap-4">
             <p className="text-sm leading-relaxed text-[var(--dim)]">
               Export dirender frame demi frame dari evaluator yang sama dengan
@@ -2822,6 +3209,12 @@ export function App() {
               {doc.background
                 ? " Background solid ikut ter-render."
                 : " Background transparan (alpha) — siap ditempel di atas latar video apa pun."}
+              {" "}Ini hanya hasil render frame animasi, bukan cadangan rig/proyek
+              yang bisa diedit. Gunakan "Cadangkan proyek" di toolbar untuk
+              menyimpan proyek beserta gambarnya.
+            </p>
+            <p className="rounded-lg bg-[var(--surface-2)] p-3 text-xs leading-relaxed text-[var(--dim)]">
+              Batas export: maksimal {MAX_EXPORT_FRAME_COUNT.toLocaleString("id-ID")} frame dan ukuran ZIP PNG sequence maksimal {Math.round(MAX_EXPORT_ARCHIVE_BYTES / (1024 * 1024))} MiB. Render per frame dibatasi hingga {MAX_RENDERED_FRAME_EDGE.toLocaleString("id-ID")} px per sisi dan {Math.round(MAX_RENDERED_FRAME_RGBA_BYTES / (1024 * 1024))} MiB RGBA; spritesheet hingga {MAX_SPRITESHEET_DIMENSION.toLocaleString("id-ID")} px per sisi dan {MAX_SPRITESHEET_PIXEL_COUNT.toLocaleString("id-ID")} piksel. Jika batas terlampaui, export menampilkan alasan dan tidak mengubah skala atau rentang frame.
             </p>
             <div className="grid grid-cols-3 gap-2">
               <NumField label="Frame awal" value={exportStart} min={0} max={clip.duration - 1} onChange={(v) => setExportStart(Math.round(v))} />
@@ -2842,7 +3235,7 @@ export function App() {
             </div>
             <button
               type="button"
-              disabled={!!exportBusy}
+              disabled={exportRunning || !!exportRunRef.current}
               onClick={() => void exportFrames("png-sequence")}
               className="rounded-xl bg-[var(--accent)] px-4 py-3 text-left font-bold text-[var(--on-accent)] disabled:opacity-50"
             >
@@ -2853,7 +3246,7 @@ export function App() {
             </button>
             <button
               type="button"
-              disabled={!!exportBusy}
+              disabled={exportRunning || !!exportRunRef.current}
               onClick={() => void exportFrames("spritesheet")}
               className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 text-left font-bold disabled:opacity-50"
             >
@@ -2872,6 +3265,15 @@ export function App() {
               <p role="status" className="text-sm text-[var(--accent)]">
                 {exportBusy}
               </p>
+            )}
+            {exportRunning && exportRunRef.current && !exportRunRef.current.cancelled && (
+              <button
+                type="button"
+                onClick={cancelExport}
+                className="rounded-lg border border-[var(--coral)] px-3 py-2 text-sm font-semibold text-[var(--coral)]"
+              >
+                Batalkan export
+              </button>
             )}
             {exportError && (
               <p role="alert" className="text-sm text-[var(--coral)]">
