@@ -67,15 +67,21 @@ The editor UI is currently in Indonesian; this README is in English.
 - **Audio timeline** — attach an imported PCM WAV to a clip, set its starting
   frame, source offset, volume, and mute. Lip-sync can generate open/closed
   mouth swaps from loudness; it does not recognize phonemes.
-- **Built-in sample characters** (procedurally drawn, no image files):
-  - Front-facing sample and a side-view (profile) sample facing right,
-    with a **Balik arah** (flip direction) button to face left — preview
-    and export flip together, the rig is untouched.
+- **Built-in fantasy sample characters** use the bundled rigging sheet.
+  **Muat sprite sheet contoh** in Slice Studio loads the separated parts,
+  excluding the assembled reference. **Prompt aset → Salin prompt** copies
+  the reusable two-panel prompt.
+  - A standing/wave rig and a right-facing locomotion rig share the same
+    three-quarter artwork. **Balik arah** mirrors the directional sample
+    in both preview and export without changing the rig.
   - Six preset clips each — Diam (idle), Melambai (wave), Berjalan (walk),
     Berlari (run), Memukul (punch), Melompat (jump) — labelled
     **Depan** (front) / **Samping** (side) in the preset library.
   - Full joints (shoulder–elbow–wrist, hip–knee–ankle) and fingered hands
     with open/fist variants that switch per clip and beat.
+  - The side sample's **Berjalan** and **Berlari** use a grounded in-place
+    cycle with heel-to-toe roll, arm follow-through and editable bone keys.
+    Existing sample clips with edited motion are left unchanged.
   - Applying a side preset to a rig that lacks near/far bones offers a
     one-click **Lengkapi rig samping & terapkan** (complete the side rig
     and apply): existing bones are mapped, missing shin/foot/wrist bones

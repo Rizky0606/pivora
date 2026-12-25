@@ -1,5 +1,6 @@
 import { restBoneWorldPoses, rotatePoint, slotWorld, type WorldPose } from "./animationEvaluator";
 import { IKHierarchyError, reparentBoneInPlacePreservingMotion } from "./riggingOperations";
+import { artworkPart } from "./fantasyArtwork";
 import {
   partRoleInfo,
   uid,
@@ -640,10 +641,10 @@ export function handSwapTargets(
     const attachment = slot?.attachment;
     if (!slot || !attachment || attachment.kind === "sequence") continue;
     const openAsset =
-      doc.assets.find((a) => a.proceduralId === procedural.terbuka) ??
+      doc.assets.find((a) => a.proceduralId && artworkPart(a.proceduralId) === procedural.terbuka) ??
       doc.assets.find((a) => a.id === attachment.assetId);
     const fistAsset =
-      doc.assets.find((a) => a.proceduralId === procedural.kepalan) ??
+      doc.assets.find((a) => a.proceduralId && artworkPart(a.proceduralId) === procedural.kepalan) ??
       doc.assets.find((a) => /(kepalan|fist|mengepal)/i.test(a.name));
     if (openAsset && fistAsset) {
       targets[role] = {
@@ -671,7 +672,7 @@ export function faceAssetIdsFor(
     semangat: "Semangat",
   };
   for (const [role, suffix] of Object.entries(names) as [FaceRole, string][]) {
-    const asset = doc.assets.find((a) => a.proceduralId === `${prefix}${suffix}`);
+    const asset = doc.assets.find((a) => a.proceduralId && artworkPart(a.proceduralId) === `${prefix}${suffix}`);
     if (asset) ids[role] = asset.id;
   }
   return ids;

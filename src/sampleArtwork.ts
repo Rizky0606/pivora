@@ -56,19 +56,73 @@ function jointCap(
   ctx.stroke();
 }
 
-const INK = "#28243a";
-const SKIN = "#f1bd91";
-const SHIRT = "#5145d8";
-const SHIRT_DARK = "#392fa8";
-const PANTS = "#334155";
-const PANTS_DARK = "#202c3b";
-const SHOE = "#f27b45";
-const HAIR = "#312342";
-// Far-side palette uses the same jacket/trouser hues at lower luminance.
-const SKIN_DARK = "#ce9368";
-const SHIRT_FAR = "#3933a2";
-const PANTS_FAR = "#263244";
-const SHOE_FAR = "#bb5635";
+const INK = "#142438";
+const SKIN = "#ecad7e";
+const SHIRT = "#168f90";
+const SHIRT_DARK = "#145063";
+const PANTS = "#3a4967";
+const PANTS_DARK = "#26314a";
+const SHOE = "#ff795e";
+const HAIR = "#25354f";
+const CREAM = "#fff4d6";
+const REFLECTOR = "#aef3df";
+const HAIR_GLEAM = "#6688aa";
+// Far-side pieces use the same materials in shade.
+const SKIN_DARK = "#c6876e";
+const SHIRT_FAR = "#216675";
+const PANTS_FAR = "#2a354e";
+const SHOE_FAR = "#c65054";
+
+function shading(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, w: number, h: number,
+  light: string, base: string, shade: string,
+): CanvasGradient {
+  const paint = ctx.createLinearGradient(x, y, x + w, y + h);
+  paint.addColorStop(0, light);
+  paint.addColorStop(0.56, base);
+  paint.addColorStop(1, shade);
+  return paint;
+}
+
+/** Woven expedition patch, sized for jacket and sleeve panels. */
+function summitPatch(ctx: CanvasRenderingContext2D, x: number, y: number, size: number): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(size / 40, size / 40);
+  roundedRect(ctx, 0, 0, 40, 40, 9);
+  ctx.fillStyle = INK;
+  ctx.fill();
+  ctx.strokeStyle = REFLECTOR;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(8, 28);
+  ctx.lineTo(19, 11);
+  ctx.lineTo(25, 21);
+  ctx.lineTo(29, 17);
+  ctx.lineTo(34, 28);
+  ctx.closePath();
+  ctx.fillStyle = CREAM;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(29, 10, 3, 0, Math.PI * 2);
+  ctx.fillStyle = SHOE;
+  ctx.fill();
+  ctx.restore();
+}
+
+function reflectiveSeam(ctx: CanvasRenderingContext2D, x: number, y: number, width: number): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + width, y);
+  ctx.strokeStyle = REFLECTOR;
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.stroke();
+  ctx.restore();
+}
 
 export const PROCEDURAL_SIZES: Record<string, { width: number; height: number }> = {
   // Limb canvases are sized around their joint pivot: e.g. armUpper's
@@ -290,7 +344,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.lineTo(w - 52, 206);
       ctx.lineTo(52, 206);
       ctx.closePath();
-      ctx.fillStyle = SHIRT;
+      ctx.fillStyle = shading(ctx, 38, 10, w - 76, 196, "#40cdb0", SHIRT, SHIRT_DARK);
       ctx.fill();
       ctx.lineWidth = 7;
       ctx.strokeStyle = INK;
@@ -316,7 +370,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.lineWidth = 10;
       ctx.strokeStyle = SHIRT_DARK;
       ctx.stroke();
-      // Bright center zip and pull-tab identify the new violet bomber jacket.
+      // Contrast zipper and pull-tab read at small playback scales.
       ctx.beginPath();
       ctx.moveTo(w / 2, 56);
       ctx.lineTo(w / 2, 190);
@@ -332,28 +386,19 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       roundedRect(ctx, w / 2 + 4, 76, 12, 20, 4);
       ctx.fillStyle = SHOE;
       ctx.fill();
-      // Chest pocket
-      roundedRect(ctx, w / 2 - 34, 132, 68, 54, 10);
+      summitPatch(ctx, 66, 76, 36);
+      for (const x of [63, 157]) {
+        roundedRect(ctx, x, 144, 50, 33, 9);
+        ctx.fillStyle = SHIRT_DARK;
+        ctx.fill();
+        reflectiveSeam(ctx, x + 9, 152, 32);
+      }
+      // Ribbed hem and belt buckle.
       ctx.fillStyle = SHIRT_DARK;
-      ctx.fill();
-      ctx.lineWidth = 6;
-      ctx.strokeStyle = INK;
-      ctx.stroke();
-      // Re-draw the zipper over the pocket so the center seam stays continuous.
-      ctx.beginPath();
-      ctx.moveTo(w / 2, 56);
-      ctx.lineTo(w / 2, 190);
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = SHOE;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(w / 2, 158, 7, 0, Math.PI * 2);
-      ctx.fillStyle = "#fff1e5";
-      ctx.fill();
-      // Orange belt echoes the jacket zipper and sneaker accents.
-      ctx.fillStyle = SHOE;
       ctx.fillRect(46, 196, w - 92, 28);
+      ctx.strokeStyle = INK;
       ctx.strokeRect(46, 196, w - 92, 28);
+      reflectiveSeam(ctx, 55, 205, w - 110);
       roundedRect(ctx, w / 2 - 20, 199, 40, 22, 5);
       ctx.fillStyle = "#ffd1a1";
       ctx.fill();
@@ -400,7 +445,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       }
       ctx.beginPath();
       ctx.arc(w / 2, 124, 104, 0, Math.PI * 2);
-      ctx.fillStyle = SKIN;
+      ctx.fillStyle = shading(ctx, 38, 62, 165, 158, "#ffdbaf", SKIN, "#c77d68");
       ctx.fill();
       ctx.lineWidth = 7;
       ctx.stroke();
@@ -427,12 +472,12 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.strokeStyle = INK;
       ctx.lineWidth = 5;
       ctx.stroke();
-      // Purple sheen, shared with the side-view hair.
+      // Brushed blue highlights connect the front and profile hair.
       ctx.beginPath();
       ctx.moveTo(w / 2 - 66, 92);
       ctx.quadraticCurveTo(w / 2 - 8, 76, w / 2 + 48, 94);
       ctx.lineWidth = 5;
-      ctx.strokeStyle = "#8e78eb";
+      ctx.strokeStyle = HAIR_GLEAM;
       ctx.stroke();
       break;
     }
@@ -454,6 +499,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.strokeStyle = INK;
       ctx.stroke();
       jointCap(ctx, w / 2, 20, 30, SHIRT);
+      summitPatch(ctx, 34, 56, 29);
       // cuff band
       ctx.beginPath();
       ctx.moveTo(w / 2 - 40, 100);
@@ -487,6 +533,10 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       // shoe (toe to the right; the left leg slot mirrors via scaleX).
       capsule(ctx, w / 2, 18, 86, 178, PANTS, INK);
       jointCap(ctx, w / 2, 18, 36, PANTS);
+      roundedRect(ctx, 23, 64, 33, 62, 8);
+      ctx.fillStyle = PANTS_DARK;
+      ctx.fill();
+      reflectiveSeam(ctx, 30, 75, 19);
       // cuff
       ctx.fillStyle = PANTS_DARK;
       ctx.fillRect(w / 2 - 43, 172, 86, 26);
@@ -504,7 +554,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.quadraticCurveTo(96, 224, 108, 240);
       ctx.quadraticCurveTo(114, 250, 108, 258);
       ctx.closePath();
-      ctx.fillStyle = SHOE;
+      ctx.fillStyle = shading(ctx, 18, 218, 90, 40, "#ffac78", SHOE, SHOE_FAR);
       ctx.fill();
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
@@ -514,7 +564,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.fillStyle = "#ffffff";
       ctx.fill();
       roundedRect(ctx, 12, 254, 100, 16, 8);
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = CREAM;
       ctx.fill();
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
@@ -654,7 +704,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.lineTo(64, 198);
       ctx.quadraticCurveTo(54, 120, 62, 44);
       ctx.closePath();
-      ctx.fillStyle = SHIRT;
+      ctx.fillStyle = shading(ctx, 143, 31, -83, 170, "#40cdb0", SHIRT, SHIRT_DARK);
       ctx.fill();
       ctx.lineWidth = 7;
       ctx.strokeStyle = INK;
@@ -689,7 +739,8 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.lineWidth = 5;
       ctx.strokeStyle = INK;
       ctx.stroke();
-      // Forward zipper and small chest pocket match the front-view bomber.
+      summitPatch(ctx, 100, 57, 26);
+      // The jacket has the same contrast zipper in both views.
       ctx.beginPath();
       ctx.moveTo(112, 44);
       ctx.quadraticCurveTo(142, 86, 140, 188);
@@ -715,12 +766,12 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.closePath();
       ctx.fillStyle = SHIRT;
       ctx.fill();
-      // Orange belt and zipper echo the front-view jacket details.
-      ctx.fillStyle = SHOE;
+      ctx.fillStyle = SHIRT_DARK;
       ctx.fillRect(58, 192, 102, 24);
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
       ctx.strokeRect(58, 192, 102, 24);
+      reflectiveSeam(ctx, 65, 200, 88);
       // Pelvis / shorts covering the hip joints.
       roundedRect(ctx, 36, 206, 142, 82, 30);
       ctx.fillStyle = PANTS;
@@ -760,7 +811,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.quadraticCurveTo(28, 58, 88, 32);
       ctx.quadraticCurveTo(132, 22, 162, 52);
       ctx.closePath();
-      ctx.fillStyle = SKIN;
+      ctx.fillStyle = shading(ctx, 166, 47, -108, 150, "#ffdbaf", SKIN, "#c77d68");
       ctx.fill();
       ctx.lineWidth = 7;
       ctx.strokeStyle = INK;
@@ -793,7 +844,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       roundedRect(ctx, 118, 84, 16, 44, 8);
       ctx.fillStyle = HAIR;
       ctx.fill();
-      // Swept fringe and violet sheen echo the front-view silhouette.
+      // Swept fringe and blue sheen echo the front-view silhouette.
       ctx.beginPath();
       ctx.moveTo(162, 56);
       ctx.quadraticCurveTo(128, 44, 112, 63);
@@ -810,7 +861,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.moveTo(138, 45);
       ctx.quadraticCurveTo(116, 53, 89, 75);
       ctx.lineWidth = 5;
-      ctx.strokeStyle = "#8e78eb";
+      ctx.strokeStyle = HAIR_GLEAM;
       ctx.stroke();
       break;
     }
@@ -834,6 +885,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.strokeStyle = INK;
       ctx.stroke();
       jointCap(ctx, w / 2, 20, 35, sleeve);
+      if (!far) summitPatch(ctx, 38, 48, 29);
       ctx.beginPath();
       ctx.moveTo(w / 2 - 38, 94);
       ctx.quadraticCurveTo(w / 2, 110, w / 2 + 38, 94);
@@ -880,6 +932,10 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.beginPath();
       ctx.arc(w / 2 + 16, 58, 20, Math.PI * 0.05, Math.PI * 0.85);
       ctx.stroke();
+      roundedRect(ctx, w / 2 - 29, 82, 33, 54, 8);
+      ctx.fillStyle = PANTS_DARK;
+      ctx.fill();
+      if (!far) reflectiveSeam(ctx, w / 2 - 22, 93, 19);
       break;
     }
     case "sideShin":
@@ -913,7 +969,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.quadraticCurveTo(112, 34, 146, 52);
       ctx.quadraticCurveTo(162, 60, 158, 72);
       ctx.closePath();
-      ctx.fillStyle = far ? SHOE_FAR : SHOE;
+      ctx.fillStyle = far ? SHOE_FAR : shading(ctx, 38, 28, 120, 44, "#ffac78", SHOE, SHOE_FAR);
       ctx.fill();
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
@@ -923,7 +979,7 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
       ctx.fillStyle = far ? "#d8d8d8" : "#ffffff";
       ctx.fill();
       roundedRect(ctx, 12, 68, 152, 17, 8);
-      ctx.fillStyle = far ? "#d8d8d8" : "#ffffff";
+      ctx.fillStyle = far ? "#b9bece" : CREAM;
       ctx.fill();
       ctx.lineWidth = 6;
       ctx.strokeStyle = INK;
@@ -1042,261 +1098,3 @@ export function makeProceduralCanvas(proceduralId: string): HTMLCanvasElement {
   return canvas;
 }
 
-/**
- * Built-in whole character (one flat image, limbs separated) so users can
- * practise slicing without importing a file first. 800×1000, transparent.
- */
-export function makeWholeCharacterCanvas(): HTMLCanvasElement {
-  const canvas = document.createElement("canvas");
-  canvas.width = 800;
-  canvas.height = 1000;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return canvas;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-
-  const limbSeg = (
-    x1: number, y1: number, x2: number, y2: number,
-    width: number, fill: string,
-  ) => {
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.lineWidth = width + 12;
-    ctx.strokeStyle = INK;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.lineWidth = width;
-    ctx.strokeStyle = fill;
-    ctx.stroke();
-  };
-
-  // Legs (behind torso bottom), separated with a clear gap.
-  limbSeg(332, 580, 318, 872, 84, PANTS);
-  limbSeg(468, 580, 482, 872, 84, PANTS);
-  // Shoes, toes pointing outward.
-  for (const s of [-1, 1]) {
-    const cx = 400 + s * 88;
-    roundedRect(ctx, cx - 62, 862, 124, 52, 24);
-    ctx.fillStyle = SHOE;
-    ctx.fill();
-    ctx.lineWidth = 7;
-    ctx.strokeStyle = INK;
-    ctx.stroke();
-    roundedRect(ctx, cx - 62, 898, 124, 18, 9);
-    ctx.fillStyle = "#ffffff";
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  // Arms angled down-out, clear of the torso so they slice cleanly.
-  for (const s of [-1, 1]) {
-    const shoulder = { x: 400 + s * 118, y: 362 };
-    const elbow = { x: 400 + s * 212, y: 528 };
-    const hand = { x: 400 + s * 262, y: 692 };
-    limbSeg(elbow.x, elbow.y, hand.x, hand.y, 56, SKIN);
-    limbSeg(shoulder.x, shoulder.y, elbow.x, elbow.y, 62, SKIN);
-    // Sleeve over the upper arm.
-    limbSeg(
-      shoulder.x, shoulder.y,
-      shoulder.x + (elbow.x - shoulder.x) * 0.55,
-      shoulder.y + (elbow.y - shoulder.y) * 0.55,
-      76, SHIRT,
-    );
-    // Open hand with fingers, angled along the forearm.
-    ctx.save();
-    ctx.translate(hand.x, hand.y - 18);
-    ctx.rotate(s * 0.32);
-    ctx.scale(s, 1);
-    ctx.translate(-60, -22);
-    drawOpenHand(ctx, 120, 160, SKIN, false);
-    ctx.restore();
-  }
-
-  // Torso.
-  ctx.beginPath();
-  ctx.moveTo(282, 332);
-  ctx.quadraticCurveTo(400, 306, 518, 332);
-  ctx.lineTo(542, 612);
-  ctx.quadraticCurveTo(400, 638, 258, 612);
-  ctx.closePath();
-  ctx.fillStyle = SHIRT;
-  ctx.fill();
-  ctx.lineWidth = 7;
-  ctx.strokeStyle = INK;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(486, 326);
-  ctx.lineTo(542, 612);
-  ctx.lineTo(492, 620);
-  ctx.lineTo(452, 336);
-  ctx.closePath();
-  ctx.fillStyle = SHIRT_DARK;
-  ctx.fill();
-  // Bomber zipper, chest emblem, and orange hem match the rigged sample.
-  ctx.beginPath();
-  ctx.moveTo(400, 344);
-  ctx.lineTo(400, 574);
-  ctx.lineWidth = 10;
-  ctx.strokeStyle = SHIRT_DARK;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(400, 346);
-  ctx.lineTo(400, 570);
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = SHOE;
-  ctx.stroke();
-  roundedRect(ctx, 406, 370, 16, 26, 5);
-  ctx.fillStyle = SHOE;
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(400, 482, 13, 0, Math.PI * 2);
-  ctx.fillStyle = SHOE;
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(394, 482);
-  ctx.lineTo(406, 482);
-  ctx.moveTo(400, 476);
-  ctx.lineTo(400, 488);
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = "#fff1e5";
-  ctx.stroke();
-  roundedRect(ctx, 362, 452, 76, 62, 12);
-  ctx.fillStyle = SHIRT_DARK;
-  ctx.fill();
-  ctx.lineWidth = 6;
-  ctx.strokeStyle = INK;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(400, 484, 13, 0, Math.PI * 2);
-  ctx.fillStyle = SHOE;
-  ctx.fill();
-  ctx.fillStyle = "#ffd1a1";
-  ctx.fillRect(262, 574, 276, 34);
-  ctx.strokeRect(262, 574, 276, 34);
-
-  // Neck + head.
-  roundedRect(ctx, 364, 272, 72, 84, 16);
-  ctx.fillStyle = SKIN;
-  ctx.fill();
-  ctx.lineWidth = 6;
-  ctx.strokeStyle = INK;
-  ctx.stroke();
-  for (const s of [-1, 1]) {
-    ctx.beginPath();
-    ctx.arc(400 + s * 114, 196, 26, 0, Math.PI * 2);
-    ctx.fillStyle = SKIN;
-    ctx.fill();
-    ctx.stroke();
-  }
-  ctx.beginPath();
-  ctx.arc(400, 188, 116, 0, Math.PI * 2);
-  ctx.fillStyle = SKIN;
-  ctx.fill();
-  ctx.lineWidth = 7;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(400, 182, 116, Math.PI * 1.02, Math.PI * 1.98);
-  ctx.quadraticCurveTo(448, 104, 400, 122);
-  ctx.quadraticCurveTo(344, 100, 286, 176);
-  ctx.closePath();
-  ctx.fillStyle = HAIR;
-  ctx.fill();
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(314, 174);
-  ctx.quadraticCurveTo(354, 140, 392, 162);
-  ctx.quadraticCurveTo(430, 178, 494, 150);
-  ctx.quadraticCurveTo(474, 192, 440, 198);
-  ctx.quadraticCurveTo(416, 198, 398, 184);
-  ctx.quadraticCurveTo(354, 204, 314, 174);
-  ctx.closePath();
-  ctx.fillStyle = HAIR;
-  ctx.fill();
-  ctx.lineWidth = 5;
-  ctx.strokeStyle = INK;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(340, 164);
-  ctx.quadraticCurveTo(394, 150, 450, 166);
-  ctx.lineWidth = 5;
-  ctx.strokeStyle = "#8e78eb";
-  ctx.stroke();
-  // Face.
-  ctx.fillStyle = INK;
-  for (const s of [-1, 1]) {
-    ctx.beginPath();
-    ctx.moveTo(400 + s * 60, 166);
-    ctx.quadraticCurveTo(400 + s * 44, 158, 400 + s * 28, 166);
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = INK;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(400 + s * 44, 196, 11, 16, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(400 + s * 44 + 3, 190, 4, 0, Math.PI * 2);
-    ctx.fillStyle = "#ffffff";
-    ctx.fill();
-    ctx.fillStyle = INK;
-    ctx.beginPath();
-    ctx.ellipse(400 + s * 72, 238, 17, 11, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(240,145,115,0.42)";
-    ctx.fill();
-    ctx.fillStyle = INK;
-  }
-  ctx.beginPath();
-  ctx.moveTo(400, 356);
-  ctx.lineTo(400, 564);
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = SHOE;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(404, 210);
-  ctx.quadraticCurveTo(414, 226, 400, 230);
-  ctx.lineWidth = 5;
-  ctx.strokeStyle = INK;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(400, 240, 28, Math.PI * 0.15, Math.PI * 0.85);
-  ctx.lineWidth = 7;
-  ctx.stroke();
-  return canvas;
-}
-
-/**
- * Built-in whole SIDE character (profile facing right, near/far limbs
- * separated) to practise slicing a profile character. Composed from the
- * same procedural parts as the side sample, laid out flat on 800x1000.
- */
-export function makeWholeSideCharacterCanvas(): HTMLCanvasElement {
-  const canvas = document.createElement("canvas");
-  canvas.width = 800;
-  canvas.height = 1000;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return canvas;
-  const put = (id: string, x: number, y: number) => {
-    ctx.drawImage(makeProceduralCanvas(id), x, y);
-  };
-  // Far limbs first (behind), offset left so they slice separately.
-  put("sideThighFar", 300, 540);
-  put("sideShinFar", 318, 705);
-  put("sideFootFar", 300, 858);
-  put("sideArmUpperFar", 318, 300);
-  put("sideArmForeFar", 330, 452);
-  put("sideHandOpenFar", 322, 580);
-  // Torso + head + face.
-  put("sideTorso", 330, 262);
-  put("sideHead", 330, 36);
-  put("faceSideSenyum", 330, 36);
-  // Near limbs in front, offset right.
-  put("sideThigh", 392, 540);
-  put("sideShin", 410, 705);
-  put("sideFoot", 392, 858);
-  put("sideArmUpper", 404, 300);
-  put("sideArmFore", 416, 452);
-  put("sideHandOpen", 408, 580);
-  return canvas;
-}

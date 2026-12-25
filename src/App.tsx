@@ -5,8 +5,10 @@ import { api } from "./api";
 import { CANVAS_PRESETS, activeClip, blankDoc, boneDepths, cloneDoc, uid, type Asset, type Bone, type Clip, type ProjectDoc, type Slot } from "./model";
 import { effectiveSequenceFrames, slotTransformAt } from "./animationEvaluator";
 import type { ImageSource } from "./canvasRenderer";
-import { ensurePresetClips, refreshSampleAssets, sampleDoc, sideSampleDoc } from "./sampleProjects";
+import { ensurePresetClips, refreshSampleArtwork, refreshSampleAssets, refreshSampleGaits, sampleDoc, sideSampleDoc } from "./sampleProjects";
 import { makeProceduralCanvas } from "./sampleArtwork";
+import { isFantasyArtwork, makeFantasyCanvas } from "./fantasyArtwork";
+import { AssetPromptDialog } from "./AssetPromptDialog";
 import { SliceStudio } from "./SliceStudio";
 import { readImageFileDimensions, validateImageDimensions } from "./imageLimits";
 import { deleteBonePreservingMotion, reparentBonePreservingMotion } from "./riggingOperations";
@@ -99,6 +101,7 @@ export function App() {
   const [autosaveTick, setAutosaveTick] = useState(0);
   const [showNewProject, setShowNewProject] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [showAssetPrompt, setShowAssetPrompt] = useState(false);
   const [sliceStudio, setSliceStudio] = useState<{
     sourceId: string | null;
     partId: string | null;
@@ -340,26 +343,22 @@ export function App() {
     const loadProject = async (): Promise<LoadedProject> => {
       const res = await api.getProject({ id });
       const projectDoc = parseProjectDoc(JSON.parse(res.doc) as unknown);
+      let refreshed = false;
       if (id === SAMPLE_PROJECT_ID) {
-        const addedClips = ensurePresetClips(projectDoc);
-        const refreshedAssets = refreshSampleAssets(projectDoc);
-        if (addedClips || refreshedAssets) {
-          return {
-            id: res.id,
-            projectDoc,
-            urls: res.assetUrls,
-            savedSerialized: res.doc,
-            notice: addedClips
-              ? "Clip preset baru ditambahkan ke karakter contoh: Diam, Berjalan, Berlari, Memukul, Melompat. Pilih lewat tab clip di atas timeline."
-              : "Karakter contoh diperbarui: tangan sekarang berjari (terbuka/kepalan berganti per beat). Untuk berjalan/berlari seperti aslinya, buka proyek \"Karakter Contoh — Tampak Samping\" di daftar proyek.",
-          };
-        }
+        refreshed = ensurePresetClips(projectDoc);
+        refreshed = refreshSampleAssets(projectDoc) || refreshed;
+      } else if (id === SIDE_SAMPLE_PROJECT_ID) {
+        refreshed = refreshSampleGaits(projectDoc);
       }
+      const artworkRefreshed = (id === SAMPLE_PROJECT_ID || id === SIDE_SAMPLE_PROJECT_ID) && refreshSampleArtwork(projectDoc);
       return {
         id: res.id,
         projectDoc,
         urls: res.assetUrls,
         savedSerialized: res.doc,
+        notice: artworkRefreshed
+          ? "Karakter contoh kini memakai aset fantasi. Gambar impor dan keyframe Anda tidak ditimpa."
+          : refreshed ? "Preset karakter contoh diperbarui tanpa menimpa klip yang sudah diedit." : undefined,
       };
     };
     try {
@@ -689,15 +688,24 @@ export function App() {
         if (imagesRef.current.delete(asset.id)) pruned = true;
         continue;
       }
-      if (imagesRef.current.get(asset.id)?.src === src) continue;
+      if (imageLoadSourcesRef.current.get(asset.id) === src) continue;
       imageLoadSourcesRef.current.set(asset.id, src);
       if (imagesRef.current.delete(asset.id)) pruned = true;
-      if (src.startsWith("proc:")) {
-        imagesRef.current.set(asset.id, {
-          src,
-          img: makeProceduralCanvas(asset.proceduralId as string),
-        });
-        pruned = true;
+      if (asset.kind === "procedural" && asset.proceduralId) {
+        if (isFantasyArtwork(asset.proceduralId)) {
+          void makeFantasyCanvas(asset.proceduralId).then((img) => {
+            if (imageLoadSourcesRef.current.get(asset.id) !== src) return;
+            imagesRef.current.set(asset.id, { src, img });
+            setImagesVersion((v) => v + 1);
+          }).catch(() => {
+            if (imageLoadSourcesRef.current.get(asset.id) !== src) return;
+            imageLoadSourcesRef.current.delete(asset.id);
+            showNotice(`Aset fantasi "${asset.name}" gagal dimuat.`);
+          });
+        } else {
+          imagesRef.current.set(asset.id, { src, img: makeProceduralCanvas(asset.proceduralId) });
+          pruned = true;
+        }
         continue;
       }
       const url = src;
@@ -709,6 +717,7 @@ export function App() {
       };
       img.onerror = () => {
         if (imageLoadSourcesRef.current.get(asset.id) === url) {
+          imageLoadSourcesRef.current.delete(asset.id);
           showNotice(`Gambar "${asset.name}" gagal dimuat dari penyimpanan.`);
         }
       };
@@ -731,7 +740,7 @@ export function App() {
       if (entry && entry.img instanceof HTMLCanvasElement) {
         return entry.img.toDataURL();
       }
-      return makeProceduralCanvas(asset.proceduralId).toDataURL();
+      return isFantasyArtwork(asset.proceduralId) ? null : makeProceduralCanvas(asset.proceduralId).toDataURL();
     }
     return asset.blobKey ? (assetUrls[asset.blobKey] ?? null) : null;
   };
@@ -1620,6 +1629,7 @@ export function App() {
           >
             Proyek &amp; preset
           </ToolButton>
+          <ToolButton label="Prompt aset" onClick={() => setShowAssetPrompt(true)}>Prompt aset</ToolButton>
           <ToolButton label="Bantuan cara pakai" onClick={() => setShowHelp(true)}>
             Bantuan
           </ToolButton>
@@ -2025,6 +2035,7 @@ export function App() {
           initialSourceId={sliceStudio.sourceId}
           initialPartId={sliceStudio.partId}
           initialTab={sliceStudio.tab}
+          onOpenAssetPrompt={() => setShowAssetPrompt(true)}
           onClose={(play) => {
             setSliceStudio(null);
             if (play) setPlaying(true);
@@ -2231,6 +2242,7 @@ export function App() {
         </Modal>
       )}
 
+      {showAssetPrompt && <AssetPromptDialog onClose={() => setShowAssetPrompt(false)} />}
       {exportDialog}
     </div>
   );

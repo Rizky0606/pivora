@@ -176,14 +176,14 @@ test("downloads MagicTouch on demand and archives a confirmed AI mask", async ({
     if (request.url().includes("jsdelivr.net") || request.url().includes("mediapipe-models")) downloads.push(request.url());
   });
   await page.getByRole("button", { name: /^Buka ruang potong gambar/ }).click();
-  await page.getByRole("button", { name: "Karakter contoh utuh (depan)", exact: true }).click();
+  await page.getByRole("button", { name: "Muat sprite sheet contoh", exact: true }).click();
   await page.getByRole("button", { name: "Potong AI", exact: true }).click();
   expect(downloads).toHaveLength(0);
   await page.getByRole("button", { name: "Unduh model AI", exact: true }).click();
   await expect(page.getByText("Model AI siap digunakan di browser.")).toBeVisible({ timeout: 40_000 });
   expect(downloads.some((url) => url.endsWith(".task"))).toBe(true);
-  await page.getByLabel("Titik AI X").fill("400");
-  await page.getByLabel("Titik AI Y").fill("180");
+  await page.getByLabel("Titik AI X").fill("186");
+  await page.getByLabel("Titik AI Y").fill("94");
   await page.getByRole("button", { name: "Pratinjau masker AI" }).click({ timeout: 25_000 });
   await page.getByRole("button", { name: "Konfirmasi masker AI: Kepala" }).click();
   await expect(page.getByText(/Bagian "Kepala".*dibuat dan terdaftar/)).toBeVisible();

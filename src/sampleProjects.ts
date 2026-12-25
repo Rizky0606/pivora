@@ -10,6 +10,8 @@ import {
 } from "./animationPresets";
 import { uid, type Asset, type Bone, type BoneRole, type ProjectDoc, type Slot } from "./model";
 import { PROCEDURAL_SIZES } from "./sampleArtwork";
+import { bakeSampleGait, sampleGaitKind } from "./sampleGait";
+import { artworkPart, fantasyArtworkSize, fantasyId, isFantasyArtwork } from "./fantasyArtwork";
 
 function proceduralAsset(id: string, name: string, proceduralId: string): Asset {
   const size = PROCEDURAL_SIZES[proceduralId] ?? { width: 200, height: 200 };
@@ -41,10 +43,10 @@ export function ensurePresetClips(draft: ProjectDoc): boolean {
     "lenganAtasKanan", "lenganAtasKiri", "kakiKanan", "kakiKiri",
   ];
   if (essential.some((role) => missingRoles.includes(role))) return false;
-  if (!draft.assets.some((a) => a.proceduralId === "faceSemangat")) {
-    draft.assets.push(
-      proceduralAsset("aset-wajah-semangat", "Wajah semangat", "faceSemangat"),
-    );
+  if (!draft.assets.some((a) => a.proceduralId && artworkPart(a.proceduralId) === "faceSemangat")) {
+    const asset = proceduralAsset("aset-wajah-semangat", "Wajah semangat", "faceSemangat");
+    if ((draft.sampleVersion ?? 0) >= 5) asset.proceduralId = fantasyId("faceSemangat");
+    draft.assets.push(asset);
   }
   const faceSlot = draft.slots.find((s) => s.attachment.kind === "sequence") ?? null;
   const scale = Math.min(draft.width, draft.height) / 1024;
@@ -348,11 +350,13 @@ export function sampleDoc(width: number, height: number, fps: number, name: stri
     sampleVersion: 4,
   };
 
-  return scaleSampleDoc(doc);
+  scaleSampleDoc(doc);
+  refreshSampleArtwork(doc);
+  return doc;
 }
 
 /**
- * Built-in side-view sample: profile character facing RIGHT with near
+ * Built-in side-view sample: character facing RIGHT with near
  * (dekat) and far (jauh, darker/behind) limbs, full joints — shoulder,
  * elbow, wrist; hip, knee, ankle — fingered open/fist hands, and a
  * frame-by-frame profile face. Walk/run presets are real side gait
@@ -499,5 +503,88 @@ export function sideSampleDoc(
     facing: "kanan",
     sampleVersion: 4,
   };
-  return scaleSampleDoc(doc);
+  scaleSampleDoc(doc);
+  for (const clip of clips) bakeSampleGait(doc, clip);
+  refreshSampleArtwork(doc);
+  return doc;
+}
+
+/** Move built-in samples to the bundled sheet without modifying imported art or bone tracks. */
+export function refreshSampleArtwork(doc: ProjectDoc): boolean {
+  if ((doc.sampleVersion ?? 0) >= 5) return false;
+  const scale = Math.min(doc.width, doc.height) / 1024;
+  const sideTorso = doc.slots.find((slot) => slot.id === "slot-badan-samping");
+  const torso = sideTorso ?? doc.slots.find((slot) => slot.id === "slot-badan");
+  const torsoAttachment = torso?.attachment;
+  const torsoAsset = torsoAttachment?.kind === "sprite"
+    ? doc.assets.find((asset) => asset.id === torsoAttachment.assetId) : undefined;
+  for (const asset of doc.assets) {
+    const id = asset.proceduralId;
+    if (asset.kind === "procedural" && id && !isFantasyArtwork(id) && fantasyArtworkSize(id)) {
+      asset.proceduralId = fantasyId(id);
+    }
+  }
+  if (torso && torso.boneId === "bone-dada" && torsoAsset?.proceduralId === fantasyId(sideTorso ? "sideTorso" : "torso")) {
+    if (sideTorso && sideTorso.y === 0 && sideTorso.scaleY === scale && sideTorso.pivotY === 0.138) {
+      sideTorso.y = -94 * scale;
+      sideTorso.scaleY = 1.19 * scale;
+    } else if (!sideTorso && torso.y === 44 * scale && torso.scaleY === scale && torso.pivotY === 0.5) {
+      torso.y = 25 * scale;
+      torso.scaleY = 1.14 * scale;
+    }
+    const back = doc.slots.reduce((lowest, slot) => Math.min(lowest, slot.z), 0);
+    const accessories = [
+      { part: "cape", name: "Jubah", z: back - 2, x: sideTorso ? -36 : 0, y: sideTorso ? -109 : -101, pivotX: 0.56, pivotY: 0.07, rotation: sideTorso ? 9 : 0, widthScale: 1 },
+      { part: "sword", name: "Pedang dekoratif", z: back - 1, x: -65, y: sideTorso ? -81 : -72, pivotX: 0.5, pivotY: 0.28, rotation: -29, widthScale: 1 },
+      { part: "mantle", name: "Kerah jubah", z: torso.z + 0.25, x: sideTorso ? 5 : 0, y: sideTorso ? -111 : -112, pivotX: 0.5, pivotY: 0.26, rotation: 0, widthScale: sideTorso ? 1 : 1.23 },
+    ];
+    for (const accessory of accessories) {
+      const assetId = `aset-fantasi-${accessory.part}`;
+      const slotId = `slot-fantasi-${accessory.part}`;
+      if (doc.assets.some((asset) => asset.id === assetId) || doc.slots.some((slot) => slot.id === slotId)) continue;
+      doc.assets.push({
+        ...fantasyArtworkSize(accessory.part)!,
+        id: assetId, name: accessory.name, kind: "procedural", proceduralId: fantasyId(accessory.part),
+      });
+      doc.slots.push({
+        id: slotId, name: accessory.name, boneId: torso.boneId,
+        visible: true, locked: false, z: accessory.z, x: accessory.x * scale, y: accessory.y * scale,
+        rotation: accessory.rotation, scaleX: scale * accessory.widthScale, scaleY: scale, opacity: 1, pivotX: accessory.pivotX, pivotY: accessory.pivotY,
+        attachment: { kind: "sprite", assetId },
+      });
+    }
+  }
+  doc.sampleVersion = 5;
+  return true;
+}
+
+/** Refresh only bone tracks that still match the previous built-in motion. */
+export function refreshSampleGaits(doc: ProjectDoc): boolean {
+  const { roles } = matchBoneRoles(doc);
+  const scale = Math.min(doc.width, doc.height) / 1024;
+  const same = (a: number, b: number) => Math.abs(a - b) < 1e-7;
+  let changed = false;
+  for (const clip of doc.clips) {
+    if (!sampleGaitKind(clip) || !clip.loop || clip.ikTracks?.length || clip.slotTracks?.length || clip.meshTracks?.length) continue;
+    const spec = SIDE_PRESET_CLIPS.find((candidate) => candidate.id === clip.id);
+    if (!spec || clip.duration !== spec.duration) continue;
+    const entries = Object.entries(spec.tracks) as [BoneRole, NonNullable<(typeof spec.tracks)[BoneRole]>][];
+    if (entries.length !== clip.tracks.length) continue;
+    const unedited = entries.every(([role, keys]) => {
+      const bone = roles[role];
+      if (!bone) return false;
+      const track = clip.tracks.find((item) => item.boneId === bone.id);
+      return track?.keys.length === keys.length && keys.every(([frame, dx, dy, rotation, interp], i) => {
+        const actual = track.keys[i]!;
+        return actual.frame === frame && actual.interp === (interp ?? "smooth")
+          && same(actual.x, bone.restX + dx * scale) && same(actual.y, bone.restY + dy * scale)
+          && same(actual.rotation, bone.restRotation + rotation);
+      });
+    });
+    if (!unedited) continue;
+    const original = clip.tracks;
+    bakeSampleGait(doc, clip);
+    changed ||= original !== clip.tracks;
+  }
+  return changed;
 }

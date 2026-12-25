@@ -35,7 +35,7 @@ import {
   type SliceRect,
   type Slot,
 } from "./model";
-import { makeWholeCharacterCanvas, makeWholeSideCharacterCanvas } from "./sampleArtwork";
+import { fantasyPartsSheet } from "./fantasyArtwork";
 import { canvasToBlob } from "./canvasRenderer";
 import { restBoneWorldPoses, rotatePoint } from "./animationEvaluator";
 
@@ -81,6 +81,7 @@ export interface SliceStudioProps {
   initialPartId: string | null;
   initialTab: SliceTab;
   onClose: (play: boolean) => void;
+  onOpenAssetPrompt: () => void;
   updateDoc: (mutate: (draft: ProjectDoc) => void, record?: boolean) => void;
   beginGesture: () => void;
   endGesture: () => void;
@@ -754,34 +755,16 @@ export function SliceStudio(props: SliceStudioProps) {
     }
   };
 
-  const importSampleWhole = async (kind: "depan" | "samping" = "depan") => {
+  const importSampleSheet = async () => {
     setError("");
-    setBusy("Menyiapkan karakter utuh contoh…");
+    setBusy("Menyiapkan sprite sheet fantasi…");
     try {
-      const canvas =
-        kind === "samping" ? makeWholeSideCharacterCanvas() : makeWholeCharacterCanvas();
-      validateImageDimensions({ width: canvas.width, height: canvas.height });
+      const canvas = await fantasyPartsSheet();
       const blob = await canvasToBlob(canvas);
-      const res = await props.uploadAsset(
-        kind === "samping" ? "karakter-samping-utuh-contoh.png" : "karakter-utuh-contoh.png",
-        blob,
-        "image/png",
-      );
-      adoptSource(
-        kind === "samping"
-          ? "Karakter samping utuh (contoh untuk dipotong)"
-          : "Karakter utuh (contoh untuk dipotong)",
-        res.blobKey,
-        canvas.width,
-        canvas.height,
-        "image/png",
-      );
-      setCharacterView(kind);
-      setPresetId(
-        kind === "samping"
-          ? (SIDE_PRESET_CLIPS[2]?.id ?? "")
-          : (PRESET_CLIPS[2]?.id ?? ""),
-      );
+      const res = await props.uploadAsset("sprite-sheet-fantasi.png", blob, "image/png");
+      adoptSource("Sprite sheet fantasi", res.blobKey, canvas.width, canvas.height, "image/png");
+      setCharacterView("samping");
+      setPresetId(SIDE_PRESET_CLIPS[2]?.id ?? "");
       setRole("kepala");
       setPartName("Kepala");
     } catch (e) {
@@ -1724,10 +1707,9 @@ export function SliceStudio(props: SliceStudioProps) {
                 <p className="text-lg font-bold">Mulai dari satu gambar utuh</p>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
                   Impor gambar karakter utuh (PNG/JPG/WebP), lalu potong jadi
-                  kepala, badan, lengan, dan kaki langsung di sini — tidak
-                  perlu aplikasi lain. Gambar aslinya tersimpan dan tidak
-                  diubah; hasil potongan jadi bagian terpisah yang posisinya
-                  terdaftar persis seperti aslinya.
+                  kepala, badan, lengan, dan kaki langsung di sini. Bisa juga
+                  mulai dari sprite sheet yang potongannya sudah terpisah.
+                  Gambar sumber tetap utuh.
                 </p>
                 <div className="mt-4 flex flex-col gap-2">
                   <button
@@ -1739,17 +1721,11 @@ export function SliceStudio(props: SliceStudioProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void importSampleWhole()}
+                    onClick={() => void importSampleSheet()}
+                    disabled={!!busy}
                     className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 font-semibold"
                   >
-                    Coba pakai karakter utuh contoh (depan)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void importSampleWhole("samping")}
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 font-semibold"
-                  >
-                    Coba pakai karakter samping utuh contoh (profil)
+                    Coba potong sprite sheet fantasi
                   </button>
                 </div>
               </div>
@@ -1837,17 +1813,18 @@ export function SliceStudio(props: SliceStudioProps) {
               </button>
               <button
                 type="button"
-                onClick={() => void importSampleWhole()}
+                onClick={() => void importSampleSheet()}
+                disabled={!!busy}
                 className="min-h-9 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold"
               >
-                Karakter contoh utuh (depan)
+                Muat sprite sheet contoh
               </button>
               <button
                 type="button"
-                onClick={() => void importSampleWhole("samping")}
+                onClick={props.onOpenAssetPrompt}
                 className="min-h-9 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 text-sm font-semibold"
               >
-                Karakter samping utuh (profil)
+                Prompt aset
               </button>
             </div>
             <p className="text-[11px] leading-relaxed text-[var(--dim)]">
