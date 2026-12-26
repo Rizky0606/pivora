@@ -153,6 +153,11 @@ export function TimelineEditor({
   const selectedCount = selectedKeyframes?.keys.length ?? 0;
   const selectedInterp = selectedKeyframes?.keys[0]?.key.interp;
   const currentInterp = selectedKeyframes?.keys.every(({ key }) => key.interp === selectedInterp) ? selectedInterp : undefined;
+  const selectedRotationMode = selectedKeyframes?.keys[0]?.key.rotationMode;
+  const currentRotationMode = !selectedKeyframes ? "legacy" as const
+    : selectedKeyframes.keys.every(({ key }) => key.rotationMode === selectedRotationMode)
+      ? selectedRotationMode ?? "legacy"
+      : "mixed";
 
   function copySelection() {
     if (!selectedKeyframes) return;
@@ -222,6 +227,25 @@ export function TimelineEditor({
       for (const { slotId, keyId } of selectedTimelineSlotKeys) {
         const key = target.slotTracks?.find((track) => track.slotId === slotId)?.keys.find((key) => key.id === keyId);
         if (key) key.interp = interp;
+      }
+    });
+  }
+
+  function changeRotationMode(mode: "legacy" | "shortest" | "continuous") {
+    if (!selectedCount || currentRotationMode === mode) return;
+    updateDoc((draft) => {
+      const target = activeClip(draft);
+      const update = (key: { rotationMode?: "shortest" | "continuous" }) => {
+        if (mode === "legacy") delete key.rotationMode;
+        else key.rotationMode = mode;
+      };
+      for (const { boneId, keyId } of selectedTimelineKeys) {
+        const key = target.tracks.find((track) => track.boneId === boneId)?.keys.find((key) => key.id === keyId);
+        if (key) update(key);
+      }
+      for (const { slotId, keyId } of selectedTimelineSlotKeys) {
+        const key = target.slotTracks?.find((track) => track.slotId === slotId)?.keys.find((key) => key.id === keyId);
+        if (key) update(key);
       }
     });
   }
@@ -706,6 +730,23 @@ export function TimelineEditor({
         </span>
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Interpolasi keyframe">
           <span className="mr-1 text-xs text-[var(--dim)]">Interpolasi ke key berikutnya</span>
+          <label className="flex min-h-9 items-center gap-2 text-xs text-[var(--dim)]">
+            Spin segmen
+            <select
+              aria-label="Mode spin keyframe"
+              value={currentRotationMode}
+              disabled={!selectedCount}
+              onChange={(event) => {
+                if (event.currentTarget.value !== "mixed") changeRotationMode(event.currentTarget.value as "legacy" | "shortest" | "continuous");
+              }}
+              className="min-h-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 text-[var(--text)] disabled:opacity-35"
+            >
+              <option value="legacy">Legacy</option>
+              <option value="shortest">Shortest</option>
+              <option value="continuous">Continuous</option>
+              {currentRotationMode === "mixed" && <option value="mixed">Campuran</option>}
+            </select>
+          </label>
           {INTERPOLATION_PREVIEWS.map(({ mode, label, path, description }) => (
             <button
               key={mode}

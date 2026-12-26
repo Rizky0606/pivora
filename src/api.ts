@@ -53,6 +53,8 @@ const ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 /** Object URLs already created for stored assets, reused across loads. */
 const objectUrlCache = new Map<string, string>();
+/** In-flight URL loads are shared so concurrent project loads create one URL. */
+const objectUrlLoads = new Map<string, { promise: Promise<string | null>; token: object }>();
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -131,6 +133,7 @@ function docMeta(docText: string): { width: number; height: number; fps: number 
 
 function revokeObjectUrls(blobKeys: readonly string[]): void {
   for (const key of blobKeys) {
+    objectUrlLoads.delete(key);
     const url = objectUrlCache.get(key);
     if (!url) continue;
     URL.revokeObjectURL(url);
@@ -425,14 +428,27 @@ async function importProjectArchive(file: Blob): Promise<{ id: string; name: str
 async function assetUrl(blobKey: string): Promise<string | null> {
   const cached = objectUrlCache.get(blobKey);
   if (cached) return cached;
-  const record = await withStore(ASSETS_STORE, "readonly", (store) =>
-    requestToPromise(store.get(blobKey) as IDBRequest<AssetRecord | undefined>),
-  );
-  if (!record) return null;
-  if (record.mimeType !== WAV_MIME) await readImageFileDimensions(record.blob);
-  const url = URL.createObjectURL(record.blob);
-  objectUrlCache.set(blobKey, url);
-  return url;
+  const loading = objectUrlLoads.get(blobKey);
+  if (loading) return loading.promise;
+
+  const token = {};
+  const load = (async (): Promise<string | null> => {
+    try {
+      const record = await withStore(ASSETS_STORE, "readonly", (store) =>
+        requestToPromise(store.get(blobKey) as IDBRequest<AssetRecord | undefined>),
+      );
+      if (!record || objectUrlLoads.get(blobKey)?.token !== token) return null;
+      if (record.mimeType !== WAV_MIME) await readImageFileDimensions(record.blob);
+      if (objectUrlLoads.get(blobKey)?.token !== token) return null;
+      const url = URL.createObjectURL(record.blob);
+      objectUrlCache.set(blobKey, url);
+      return url;
+    } finally {
+      if (objectUrlLoads.get(blobKey)?.token === token) objectUrlLoads.delete(blobKey);
+    }
+  })();
+  objectUrlLoads.set(blobKey, { promise: load, token });
+  return load;
 }
 
 export const api = {

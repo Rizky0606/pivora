@@ -59,6 +59,36 @@ describe("portable project archive", () => {
     expect([...new Uint8Array(await imported.assets[0]!.blob.arrayBuffer())]).toEqual([...assetBytes]);
   });
 
+  it("round-trips optional explicit rotation modes and preserves legacy omission", async () => {
+    const doc = blankDoc(320, 240, 24, "Karakter");
+    doc.assets.push({ id: "image-1", name: "gambar.png", kind: "blob", blobKey: "assets/original", width: 2, height: 2, mime: "image/png" });
+    const clip = doc.clips[0]!;
+    clip.tracks = [{ boneId: doc.bones[0]!.id, keys: [
+      { id: "shortest-key", frame: 0, x: 0, y: 0, rotation: 0, interp: "linear", rotationMode: "shortest" },
+      { id: "continuous-key", frame: 1, x: 0, y: 0, rotation: 720, interp: "linear", rotationMode: "continuous" },
+      { id: "legacy-key", frame: 2, x: 0, y: 0, rotation: 720, interp: "linear" },
+    ] }];
+    const slot = {
+      id: "slot", name: "Slot", boneId: null, visible: true, locked: false, z: 0,
+      x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, pivotX: 0.5, pivotY: 0.5,
+      attachment: { kind: "sprite" as const, assetId: "image-1" },
+    };
+    doc.slots.push(slot);
+    clip.slotTracks = [{ slotId: slot.id, keys: [
+      { id: "slot-shortest-key", frame: 0, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear", rotationMode: "shortest" },
+      { id: "slot-continuous-key", frame: 1, x: 0, y: 0, rotation: 720, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear", rotationMode: "continuous" },
+      { id: "slot-legacy-key", frame: 2, x: 0, y: 0, rotation: 720, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear" },
+    ] }];
+    const serialized = JSON.stringify(doc);
+    const imported = await readProjectArchive(await createProjectArchive(doc.name, serialized, [asset()]));
+    expect(imported.doc).toBe(serialized);
+    const restored = JSON.parse(imported.doc);
+    expect(restored.clips[0].tracks[0].keys.map((key: { rotationMode?: string }) => key.rotationMode))
+      .toEqual(["shortest", "continuous", undefined]);
+    expect(restored.clips[0].slotTracks[0].keys.map((key: { rotationMode?: string }) => key.rotationMode))
+      .toEqual(["shortest", "continuous", undefined]);
+  });
+
   it("backs up a frame-by-frame project beyond the former 100-image limit", async () => {
     const doc = blankDoc(320, 240, 24, "Cel panjang");
     const template = asset();
@@ -140,6 +170,13 @@ describe("portable project archive", () => {
     await expect(readProjectArchive(new Blob([bytes]))).rejects.toThrow(/checksum.*rusak/i);
   });
 
+  it("rejects a local header CRC that differs from the central directory", async () => {
+    const bytes = new Uint8Array(await rawArchive().arrayBuffer());
+    // The ZIP local-header CRC starts 14 bytes after the first header, for manifest.json.
+    bytes[14] = bytes[14]! ^ 0xff;
+    await expect(readProjectArchive(new Blob([bytes]))).rejects.toThrow(/header lokal dan direktori pusat ZIP berbeda/i);
+  });
+
   it("rejects empty exported asset names", async () => {
     await expect(createProjectArchive("Karakter", docFor(), [{ ...asset(), name: "  " }])).rejects.toThrow(/nama file gambar kosong/i);
   });
@@ -152,6 +189,35 @@ describe("portable project archive", () => {
   it("rejects malformed project asset rows", async () => {
     const malformed = JSON.stringify({ assets: [null], bones: [], slots: [], clips: [] });
     await expect(readProjectArchive(rawArchive({ doc: malformed }))).rejects.toThrow(/baris assets.*tidak valid/i);
+  });
+
+  it("rejects an archived polygon vertex outside its nested source rectangle", async () => {
+    const doc = blankDoc(320, 240, 24, "Karakter");
+    doc.assets.push(
+      { id: "source-art", name: "Sumber", kind: "blob", blobKey: "source-blob", width: 2, height: 2, mime: "image/png" },
+      {
+        id: "slice-art", name: "Part", kind: "blob", blobKey: "part-blob", width: 2, height: 2, mime: "image/png",
+        slice: {
+          sourceId: "source-1", kind: "polygon", rect: { x: 0, y: 0, width: 2, height: 2 },
+          polygon: [{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 1, y: 2.01 }], canvasOffsetX: 0, canvasOffsetY: 0,
+        },
+      },
+    );
+    doc.artworkSources = [{ id: "source-1", assetId: "source-art", name: "Sumber", x: 0, y: 0, scale: 1 }];
+    const manifest = {
+      format: "pivora-animproj", version: 1, name: "Karakter",
+      assets: [
+        { blobKey: "source-blob", path: "assets/000.bin", name: "source.png", mimeType: "image/png", size: assetBytes.length },
+        { blobKey: "part-blob", path: "assets/001.bin", name: "part.png", mimeType: "image/png", size: assetBytes.length },
+      ],
+    };
+    const archive = makeZip([
+      { name: "manifest.json", data: new TextEncoder().encode(JSON.stringify(manifest)) },
+      { name: "project.json", data: new TextEncoder().encode(JSON.stringify(doc)) },
+      { name: "assets/000.bin", data: assetBytes },
+      { name: "assets/001.bin", data: assetBytes },
+    ]);
+    await expect(readProjectArchive(archive)).rejects.toThrow(/assets\[1\]\.slice\.polygon\[2\]\.y.*persegi irisan/i);
   });
 
   it("rejects unbacked blob assets and blob references on procedural assets", async () => {

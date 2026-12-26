@@ -212,6 +212,7 @@ export interface Keyframe {
   y: number;
   rotation: number;
   interp: Interp; // interpolation of the segment starting at this key
+  rotationMode?: "shortest" | "continuous";
 }
 
 export interface BoneTrack {
@@ -232,6 +233,7 @@ export interface SlotTransformKeyframe extends SlotTransform {
   id: string;
   frame: number;
   interp: Interp;
+  rotationMode?: "shortest" | "continuous";
 }
 
 export interface SlotTrack {

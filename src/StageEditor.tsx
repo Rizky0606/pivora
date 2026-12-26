@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction, type RefObject, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
 import { activeClip, cloneDoc, MAX_IK_COORD, uid, type Bone, type Clip, type IKPoint, type MeshPoint, type ProjectDoc, type Slot } from "./model";
 import { boneLocalAt, boneWorldPoses, effectiveSequenceFrames, effectiveSpriteAssetId, evaluate, meshOffsetsAt, meshWorldBasis, restBoneWorldPoses, rotatePoint, sampleIKTarget, sequenceAt, slotWorld, slotTransformAt, type DrawItem } from "./animationEvaluator";
-import { drawScene, type ImageSource } from "./canvasRenderer";
+import { drawArtworkReference, drawScene, type ImageSource } from "./canvasRenderer";
+import { analyzeSilhouette, type SilhouetteAnalysis } from "./visualQa";
 import { applyTwoBoneIKPose, ensureIKTargetKey, resolveTwoBoneIKChain } from "./inverseKinematics";
 import { distanceToSegment, pointerToStageDocument, stageBackingScale, zoomStageAtPoint } from "./stageViewport";
 import { ensureKey, ensureSlotTransformKey } from "./editorKeyframes";
@@ -188,6 +189,17 @@ export function StageEditor({
 }: StageEditorProps) {
   const [stageSize, setStageSize] = useState({ w: 800, h: 600 });
   const [stageZoom, setStageZoom] = useState(1);
+  const [restPoseGhost, setRestPoseGhost] = useState(false);
+  const [referenceSourceId, setReferenceSourceId] = useState("");
+  const [referenceVisible, setReferenceVisible] = useState(false);
+  const [referenceOpacity, setReferenceOpacity] = useState(50);
+  const [silhouetteQa, setSilhouetteQa] = useState<{
+    analysis: SilhouetteAnalysis;
+    frame: number;
+    sampleWidth: number;
+    sampleHeight: number;
+  } | { error: string } | null>(null);
+  const qaCanvasesRef = useRef<{ reference: HTMLCanvasElement; artwork: HTMLCanvasElement } | null>(null);
   const [stagePan, setStagePan] = useState({ x: 0, y: 0 });
   const dragRef = useRef<DragState | null>(null);
   const meshDragRef = useRef<MeshDrag | null>(null);
@@ -195,6 +207,10 @@ export function StageEditor({
   const panDragRef = useRef<{ pointerId: number; x: number; y: number; startPan: { x: number; y: number } } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const artworkSources = doc.artworkSources ?? [];
+  const referenceSource = artworkSources.find((source) => source.id === referenceSourceId) ?? artworkSources[0];
+  const referenceImage = referenceSource ? images.get(referenceSource.assetId) : undefined;
 
   const celSlotId = celEdit?.slotId;
   const celFrameId = celEdit?.frameId;
@@ -242,6 +258,50 @@ export function StageEditor({
   const stageScale = Math.max(0.001, Math.min((stageSize.w - 20) / doc.width, (stageSize.h - 20) / doc.height));
   const viewportZoom = stageScale * stageZoom;
   const editZoom = viewportZoom * (previewCamera ? cameraAt(clip, frame).zoom : 1);
+
+  const compareSilhouette = () => {
+    if (!referenceSource || !referenceImage) {
+      setSilhouetteQa({ error: "Pilih artwork sumber yang gambarnya sudah dimuat sebelum membandingkan." });
+      return;
+    }
+    try {
+      const sampleScale = Math.min(1, 768 / doc.width, 768 / doc.height);
+      const sampleWidth = Math.max(1, Math.ceil(doc.width * sampleScale));
+      const sampleHeight = Math.max(1, Math.ceil(doc.height * sampleScale));
+      let canvases = qaCanvasesRef.current;
+      if (!canvases) {
+        canvases = { reference: document.createElement("canvas"), artwork: document.createElement("canvas") };
+        qaCanvasesRef.current = canvases;
+      }
+      for (const canvas of [canvases.reference, canvases.artwork]) {
+        if (canvas.width !== sampleWidth) canvas.width = sampleWidth;
+        if (canvas.height !== sampleHeight) canvas.height = sampleHeight;
+      }
+      const referenceContext = canvases.reference.getContext("2d", { willReadFrequently: true });
+      const artworkContext = canvases.artwork.getContext("2d", { willReadFrequently: true });
+      if (!referenceContext || !artworkContext) throw new Error("Canvas 2D is unavailable.");
+      const camera = previewCamera ? cameraAt(clip, frame) : DEFAULT_CAMERA;
+      for (const context of [referenceContext, artworkContext]) {
+        context.setTransform(1, 0, 0, 1, 0, 0);
+        context.clearRect(0, 0, sampleWidth, sampleHeight);
+        context.setTransform(sampleScale, 0, 0, sampleScale, 0, 0);
+      }
+      drawScene(artworkContext, doc, frame, images, {
+        onionSkin: false,
+        onionOpacity: 0,
+        background: false,
+        camera,
+      });
+      drawArtworkReference(referenceContext, referenceSource, referenceImage, doc, camera, 1);
+      const analysis = analyzeSilhouette(
+        referenceContext.getImageData(0, 0, sampleWidth, sampleHeight),
+        artworkContext.getImageData(0, 0, sampleWidth, sampleHeight),
+      );
+      setSilhouetteQa({ analysis, frame, sampleWidth, sampleHeight });
+    } catch (error) {
+      setSilhouetteQa({ error: error instanceof Error ? error.message : "Silhouette comparison failed." });
+    }
+  };
 
   const zoomAtClientPoint = (clientX: number, clientY: number, factor: number) => {
     const wrap = stageWrapRef.current;
@@ -297,10 +357,14 @@ export function StageEditor({
         onionSkin: onionOn && !playingRef.current,
         onionOpacity,
         background: true,
+        restPoseGhost: restPoseGhost && mode === "rig",
         previewCel: celCanvas && celSlotId && celFrameId && celAssetId && clip.id === celClipId
           ? { slotId: celSlotId, frameId: celFrameId, assetId: celAssetId, image: celCanvas }
           : undefined,
       });
+      if (referenceVisible && referenceSource && referenceImage) {
+        drawArtworkReference(ctx, referenceSource, referenceImage, doc, camera, referenceOpacity / 100);
+      }
 
       const bonePoses = boneWorldPoses(doc, clip, frameToDraw);
       const unit = 1 / (viewportZoom * camera.zoom);
@@ -419,7 +483,7 @@ export function StageEditor({
     return () => {
       drawFrameRef.current = () => {};
     };
-  }, [doc, clip, images, stageScale, viewportZoom, showBones, selection, selectedSlot, onionOn, onionOpacity, tool, celCanvas, celSlotId, celFrameId, celAssetId, celClipId, meshSettings, mode, previewCamera]);
+  }, [doc, clip, images, stageScale, viewportZoom, showBones, selection, selectedSlot, onionOn, onionOpacity, tool, celCanvas, celSlotId, celFrameId, celAssetId, celClipId, meshSettings, mode, previewCamera, restPoseGhost, referenceVisible, referenceSource, referenceImage, referenceOpacity]);
 
   useEffect(() => {
     if (!playing) drawFrameRef.current(frame);
@@ -920,6 +984,72 @@ export function StageEditor({
           }}
         />
       </div>
+      {mode === "rig" && artworkSources.length > 0 && <div className="absolute top-24 right-3 z-10 w-64 rounded-lg border border-[var(--border)] bg-[var(--surface)]/95 p-2.5 shadow-lg">
+        <label className="block text-xs font-semibold" htmlFor="stage-reference-source">Artwork reference</label>
+        <select
+          id="stage-reference-source"
+          aria-label="Artwork reference source"
+          value={referenceSource?.id ?? ""}
+          onChange={(event) => { setReferenceSourceId(event.currentTarget.value); setSilhouetteQa(null); }}
+          className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-xs text-[var(--text)]"
+        >
+          {artworkSources.map((source) => <option key={source.id} value={source.id}>{source.name}</option>)}
+        </select>
+        <label className="mt-2 flex items-center justify-between gap-2 text-xs" htmlFor="stage-reference-opacity">
+          <span>Opacity</span><output>{referenceOpacity}%</output>
+        </label>
+        <input
+          id="stage-reference-opacity"
+          aria-label="Reference overlay opacity"
+          type="range" min="0" max="100" step="1" value={referenceOpacity}
+          onChange={(event) => setReferenceOpacity(Number(event.currentTarget.value))}
+          className="w-full accent-[var(--accent)]"
+        />
+        <label className="mt-1 flex items-center gap-2 text-xs">
+          <input type="checkbox" checked={referenceVisible} onChange={(event) => setReferenceVisible(event.currentTarget.checked)} />
+          Show reference overlay
+        </label>
+        <button
+          type="button"
+          aria-label="Compare alpha silhouettes"
+          disabled={!referenceImage}
+          onClick={compareSilhouette}
+          className="mt-2 w-full rounded border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-xs disabled:opacity-50"
+        >
+          Compare alpha silhouettes
+        </button>
+        <p className="mt-1 text-[10px] leading-snug text-[var(--dim)]">
+          On-demand alpha-mask heuristic; samples at up to 768 px per edge. Does not alter artwork or export.
+        </p>
+        {silhouetteQa && <div className="mt-2 max-h-36 overflow-auto text-[11px] leading-snug" role={"error" in silhouetteQa ? "alert" : "status"}>
+          {"error" in silhouetteQa ? <p>{silhouetteQa.error}</p> : silhouetteQa.analysis.referencePixels === 0 ? (
+            <p>No opaque reference pixels at the selected alpha threshold; coverage score is not meaningful.</p>
+          ) : <>
+            <p>Frame {silhouetteQa.frame} · sample {silhouetteQa.sampleWidth}×{silhouetteQa.sampleHeight} · alpha-mask IoU {(silhouetteQa.analysis.iou * 100).toFixed(1)}%</p>
+            <p>Reference alpha pixels: {silhouetteQa.analysis.referencePixels}; artwork alpha pixels: {silhouetteQa.analysis.artworkPixels}.</p>
+            <p>Missing reference coverage: {silhouetteQa.analysis.missingPixels} pixels. Check part placement, scale, visibility, and pose where the reference alpha mask is uncovered.</p>
+            <p>Extra artwork alpha: {silhouetteQa.analysis.extraPixels} pixels. Check protruding or misplaced parts against the reference alpha mask.</p>
+            <p>Interior enclosed gaps: {silhouetteQa.analysis.seamPixels} missing pixels with four opaque reference neighbors; heuristic only, not a literal source-seam diagnosis. Inspect overlaps or patch uncovered joints.</p>
+          </>}
+        </div>}
+      </div>}
+
+      {mode === "rig" && <div className="absolute top-14 right-3 z-10">
+        <button
+          type="button"
+          aria-label="Tampilkan ghost pose istirahat"
+          aria-pressed={restPoseGhost}
+          title="Tampilkan gambar susunan saat pose istirahat"
+          onClick={() => setRestPoseGhost((visible) => !visible)}
+          className={`inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-sm whitespace-nowrap transition-colors ${
+            restPoseGhost
+              ? "border-[var(--accent)] bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+              : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--dim)]"
+          }`}
+        >
+          {restPoseGhost ? "Ghost istirahat: aktif" : "Ghost istirahat"}
+        </button>
+      </div>}
       <div className="absolute top-2 right-3 z-10 flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)]/95 p-1 shadow-lg" role="group" aria-label="Navigasi stage" title="Gulir untuk zoom; tahan Space atau gunakan tombol tengah mouse untuk pan">
         <ToolButton label="Perkecil stage" title="Perkecil stage" onClick={() => zoomAtStageCenter(1 / 1.25)}>
           −

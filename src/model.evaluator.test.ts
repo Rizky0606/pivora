@@ -30,6 +30,123 @@ describe("bone pose evaluation", () => {
     expect(boneLocalAt(doc, clip, root, 5).rotation).toBeCloseTo(midpoint);
   });
 
+  it.each([
+    ["shortest", 0],
+    ["continuous", 360],
+  ] as const)("applies explicit %s rotation mode to bone and slot key segments", (rotationMode, midpoint) => {
+    const doc = blankDoc(100, 100, 24, "Explicit rotation mode test");
+    const clip = doc.clips[0]!;
+    const root = doc.bones[0]!;
+    clip.loop = false;
+    clip.tracks = [{
+      boneId: root.id,
+      keys: [
+        { id: "bone-start", frame: 0, x: root.restX, y: root.restY, rotation: 0, interp: "linear", rotationMode },
+        { id: "bone-end", frame: 10, x: root.restX, y: root.restY, rotation: 720, interp: "linear" },
+      ],
+    }];
+    const slot = {
+      id: "rotation-mode-slot",
+      name: "Rotation mode slot",
+      boneId: null,
+      visible: true,
+      locked: false,
+      z: 0,
+      x: 0,
+      y: 0,
+      rotation: 0,
+      scaleX: 1,
+      scaleY: 1,
+      opacity: 1,
+      pivotX: 0.5,
+      pivotY: 0.5,
+      attachment: { kind: "sprite" as const, assetId: "rotation-mode-asset" },
+    };
+    doc.slots.push(slot);
+    clip.slotTracks = [{ slotId: slot.id, keys: [
+      { id: "slot-start", frame: 0, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear", rotationMode },
+      { id: "slot-end", frame: 10, x: 0, y: 0, rotation: 720, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear" },
+    ] }];
+
+    expect(boneLocalAt(doc, clip, root, 5).rotation).toBeCloseTo(midpoint);
+    expect(slotTransformAt(clip, slot, 5).rotation).toBeCloseTo(midpoint);
+  });
+
+  it("keeps missing rotation mode on the legacy multi-turn path", () => {
+    const doc = blankDoc(100, 100, 24, "Legacy rotation mode test");
+    const clip = doc.clips[0]!;
+    const root = doc.bones[0]!;
+    clip.loop = false;
+    clip.tracks = [{ boneId: root.id, keys: [
+      { id: "legacy-start", frame: 0, x: 0, y: 0, rotation: 0, interp: "linear" },
+      { id: "legacy-end", frame: 10, x: 0, y: 0, rotation: 720, interp: "linear" },
+    ] }];
+    const slot = {
+      id: "legacy-rotation-slot", name: "Legacy", boneId: null, visible: true, locked: false,
+      z: 0, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, pivotX: 0.5, pivotY: 0.5,
+      attachment: { kind: "sprite" as const, assetId: "legacy-rotation-asset" },
+    };
+    doc.slots.push(slot);
+    clip.slotTracks = [{ slotId: slot.id, keys: [
+      { id: "legacy-slot-start", frame: 0, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear" },
+      { id: "legacy-slot-end", frame: 10, x: 0, y: 0, rotation: 720, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear" },
+    ] }];
+
+    expect(boneLocalAt(doc, clip, root, 5).rotation).toBeCloseTo(360);
+    expect(slotTransformAt(clip, slot, 5).rotation).toBeCloseTo(360);
+  });
+
+  it("uses shortest-angle interpolation for smooth bone and slot rotations", () => {
+    const doc = blankDoc(100, 100, 24, "Smooth angle test");
+    const clip = doc.clips[0]!;
+    const root = doc.bones[0]!;
+    clip.loop = false;
+    clip.tracks = [{
+      boneId: root.id,
+      keys: [
+        { id: "bone-before", frame: 0, x: root.restX, y: root.restY, rotation: 170, interp: "smooth" },
+        { id: "bone-middle", frame: 10, x: root.restX, y: root.restY, rotation: -170, interp: "smooth" },
+        { id: "bone-after", frame: 20, x: root.restX, y: root.restY, rotation: -150, interp: "smooth" },
+      ],
+    }];
+    const slot = {
+      id: "smooth-angle-slot",
+      name: "Smooth angle slot",
+      boneId: null,
+      visible: true,
+      locked: false,
+      z: 0,
+      x: 0,
+      y: 0,
+      rotation: 0,
+      scaleX: 1,
+      scaleY: 1,
+      opacity: 1,
+      pivotX: 0.5,
+      pivotY: 0.5,
+      attachment: { kind: "sprite" as const, assetId: "smooth-angle-asset" },
+    };
+    doc.slots.push(slot);
+    clip.slotTracks = [{ slotId: slot.id, keys: [
+      { id: "slot-before", frame: 0, x: 0, y: 0, rotation: 170, scaleX: 1, scaleY: 1, opacity: 1, interp: "smooth" },
+      { id: "slot-middle", frame: 10, x: 0, y: 0, rotation: -170, scaleX: 1, scaleY: 1, opacity: 1, interp: "smooth" },
+      { id: "slot-after", frame: 20, x: 0, y: 0, rotation: -150, scaleX: 1, scaleY: 1, opacity: 1, interp: "smooth" },
+    ] }];
+
+    for (const frame of [2, 5, 8]) {
+      const boneRotation = boneLocalAt(doc, clip, root, frame).rotation;
+      const slotRotation = slotTransformAt(clip, slot, frame).rotation;
+      expect(boneRotation).toBeGreaterThan(170);
+      expect(boneRotation).toBeLessThan(190);
+      expect(slotRotation).toBeGreaterThan(170);
+      expect(slotRotation).toBeLessThan(190);
+    }
+    expect(boneLocalAt(doc, clip, root, 5).rotation).toBeGreaterThan(170);
+    expect(boneLocalAt(doc, clip, root, 5).rotation).toBeLessThan(190);
+    expect(slotTransformAt(clip, slot, 5).rotation).toBeGreaterThan(170);
+    expect(slotTransformAt(clip, slot, 5).rotation).toBeLessThan(190);
+  });
+
   it("evaluates animated slot transforms and falls back to the static transform", () => {
     const doc = blankDoc(100, 100, 24, "Slot transform test");
     const clip = doc.clips[0]!;

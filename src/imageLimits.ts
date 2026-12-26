@@ -88,3 +88,33 @@ export async function readImageFileDimensions(file: Blob): Promise<ImageDimensio
   }
   return validateImageDimensions(dimensions);
 }
+async function decodeImageSource(src: string, decodeError: string): Promise<HTMLImageElement> {
+  const image = new Image();
+  image.src = src;
+  try {
+    await image.decode();
+  } catch {
+    throw new Error(decodeError);
+  }
+  validateImageDimensions({ width: image.naturalWidth, height: image.naturalHeight });
+  return image;
+}
+
+/** Checks an object URL's encoded dimensions before decoding its stored image. */
+export async function decodeImageUrl(url: string, decodeError: string): Promise<HTMLImageElement> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(decodeError);
+  await readImageFileDimensions(await response.blob());
+  return decodeImageSource(url, decodeError);
+}
+
+/** Decodes a Blob only after its encoded dimensions pass the allocation limits. */
+export async function decodeImageBlob(file: Blob, decodeError: string): Promise<HTMLImageElement> {
+  await readImageFileDimensions(file);
+  const url = URL.createObjectURL(file);
+  try {
+    return await decodeImageSource(url, decodeError);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}

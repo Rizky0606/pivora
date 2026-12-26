@@ -4,6 +4,22 @@ import { createProjectArchive, readProjectArchive } from "../src/projectArchive"
 import { readFile } from "node:fs/promises";
 import { BlobSource, Input, WEBM } from "mediabunny";
 
+function storedZipEntry(bytes: Uint8Array, target: string): Uint8Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  while (offset + 30 <= bytes.length && view.getUint32(offset, true) === 0x04034b50) {
+    const size = view.getUint32(offset + 18, true);
+    const nameLength = view.getUint16(offset + 26, true);
+    const extraLength = view.getUint16(offset + 28, true);
+    const nameStart = offset + 30;
+    const name = new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLength));
+    const dataStart = nameStart + nameLength + extraLength;
+    if (name === target) return bytes.subarray(dataStart, dataStart + size);
+    offset = dataStart + size;
+  }
+  throw new Error(`ZIP entry not found: ${target}`);
+}
+
 async function artwork(page: Page, color: string, size: number) {
   return Buffer.from(await page.evaluate(async ({ color, size }) => {
     const canvas = new OffscreenCanvas(size, size);
@@ -93,6 +109,56 @@ test("previews camera motion over a screen-fixed background, and persists both",
   const saved = await downloadProject(page);
   expect(saved.backgroundLayer).toMatchObject({ fit: "stretch", opacity: 1 });
   expect(activeClip(saved).cameraKeys?.map(({ frame, x }) => [frame, x])).toEqual([[0, 0], [4, 24]]);
+});
+
+test("camera-matched preview and PNG export representative-pixel smoke check", async ({ page }) => {
+  await page.goto("/");
+  const doc = blankDoc(64, 64, 24, "Preview export parity");
+  activeClip(doc).cameraKeys = [{ id: "camera", frame: 0, x: 4, y: 0, zoom: 2, interp: "linear" }];
+  doc.assets.push({ id: "art", name: "Art", kind: "blob", blobKey: "parity-art", width: 16, height: 16, mime: "image/png" });
+  doc.bones = [];
+  doc.slots.push({ id: "art-slot", name: "Art", boneId: null, visible: true, locked: false, z: 0,
+    x: 24, y: 32, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, pivotX: 0.5, pivotY: 0.5,
+    attachment: { kind: "sprite", assetId: "art" } });
+  const png = await artwork(page, "#e83d71", 16);
+  const archive = await createProjectArchive(doc.name, JSON.stringify(doc), [
+    { blobKey: "parity-art", name: "Art.png", mimeType: "image/png", blob: new Blob([png], { type: "image/png" }) },
+  ]);
+  await page.getByLabel("Impor cadangan proyek animasi", { exact: true }).setInputFiles({
+    name: "parity.animproj", mimeType: "application/zip", buffer: Buffer.from(await archive.arrayBuffer()),
+  });
+  await expect(page.getByText(/berhasil diimpor sebagai salinan baru dan dibuka/)).toBeVisible();
+  await page.getByRole("button", { name: "Mode Pose/Animasi (keyframe)" }).click();
+  const stage = page.getByRole("img", { name: /^Stage animasi/ });
+  await page.getByRole("button", { name: "Pengaturan scene", exact: true }).click();
+  const cameraPreview = page.getByLabel("Preview dari kamera");
+  if (!(await cameraPreview.isChecked())) await cameraPreview.check();
+  const previewPixel = () => stage.evaluate((canvas: HTMLCanvasElement) => {
+    const point = canvas.getContext("2d")!.getImageData(Math.floor(canvas.width * 8 / 64), Math.floor(canvas.height * 32 / 64), 1, 1);
+    return Array.from(point.data);
+  });
+  await expect.poll(previewPixel).toEqual([232, 61, 113, 255]);
+  const preview = await previewPixel();
+  await page.getByRole("button", { name: "Pengaturan scene", exact: true }).click();
+  await page.getByRole("button", { name: "Export animasi", exact: true }).click();
+  await page.getByLabel("Frame awal", { exact: true }).fill("0");
+  await page.getByLabel("Frame akhir", { exact: true }).fill("0");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: /PNG sequence \(ZIP\)/ }).click(),
+  ]);
+  const pngBytes = storedZipEntry(new Uint8Array(await readFile((await download.path())!)), "frame_0001.png");
+  const exported = await page.evaluate(async (bytes) => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(bytes)], { type: "image/png" }));
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width; canvas.height = bitmap.height;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(bitmap, 0, 0);
+      return Array.from(context.getImageData(8, 32, 1, 1).data);
+    } finally { bitmap.close(); }
+  }, Array.from(pngBytes));
+  expect(exported).toEqual(preview);
 });
 
 test("imports a compatible clip and a second independently positioned character", async ({ page }) => {

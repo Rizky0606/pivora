@@ -84,9 +84,9 @@ function interpolateValue(
   return Math.min(Math.max(value, Math.min(a, b)), Math.max(a, b));
 }
 
-function angularDelta(from: number, to: number): number {
+function angularDelta(from: number, to: number, mode?: "shortest" | "continuous"): number {
   const delta = to - from;
-  if (Math.abs(delta) >= 360) return delta;
+  if (mode === "continuous" || (mode === undefined && Math.abs(delta) >= 360)) return delta;
   const wrapped = ((delta + 180) % 360 + 360) % 360 - 180;
   return Math.abs(wrapped) === 180 ? Math.sign(delta) * 180 : wrapped;
 }
@@ -101,12 +101,12 @@ function interpolatePose(
   next?: Keyframe,
   nextDistance = 0,
 ): LocalPose {
-  const rotationEnd = a.rotation + angularDelta(a.rotation, b.rotation);
+  const rotationEnd = a.rotation + angularDelta(a.rotation, b.rotation, a.rotationMode);
   const rotationPrevious = previous
-    ? a.rotation - angularDelta(previous.rotation, a.rotation)
+    ? a.rotation - angularDelta(previous.rotation, a.rotation, previous.rotationMode)
     : undefined;
   const rotationNext = next
-    ? rotationEnd + angularDelta(b.rotation, next.rotation)
+    ? rotationEnd + angularDelta(b.rotation, next.rotation, b.rotationMode)
     : undefined;
   return {
     x: interpolateValue(a.x, b.x, t, a.interp, span, previous?.x, previousDistance, next?.x, nextDistance),
@@ -322,11 +322,15 @@ export function slotTransformAt(clip: Clip, slot: Slot, frame: number): SlotTran
   }
   const value = (field: keyof SlotTransform): number => {
     const from = a[field];
-    const to = field === "rotation" ? from + angularDelta(from, b[field]) : b[field];
+    const to = field === "rotation" ? from + angularDelta(from, b[field], a.rotationMode) : b[field];
     const prior = previous?.[field];
     const following = next?.[field];
-    const adjustedPrevious = field === "rotation" && prior !== undefined ? from - angularDelta(prior, from) : prior;
-    const adjustedNext = field === "rotation" && following !== undefined ? to + angularDelta(b.rotation, following as number) : following;
+    const adjustedPrevious = field === "rotation" && prior !== undefined
+      ? from - angularDelta(prior, from, previous?.rotationMode)
+      : prior;
+    const adjustedNext = field === "rotation" && following !== undefined
+      ? to + angularDelta(b.rotation, following as number, b.rotationMode)
+      : following;
     return interpolateValue(from, to, t, a.interp, span, adjustedPrevious, previousDistance, adjustedNext, nextDistance);
   };
   return { x: value("x"), y: value("y"), rotation: value("rotation"), scaleX: value("scaleX"), scaleY: value("scaleY"), opacity: value("opacity") };

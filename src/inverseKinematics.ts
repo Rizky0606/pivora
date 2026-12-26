@@ -127,6 +127,7 @@ export function applyTwoBoneIKPose(
         y: local.y,
         rotation: local.rotation,
         interp: "smooth",
+        rotationMode: "shortest",
       };
       track.keys.push(key);
       track.keys.sort((a, b) => a.frame - b.frame);

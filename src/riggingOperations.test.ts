@@ -219,6 +219,38 @@ describe("preserving rig hierarchy operations", () => {
     }
   });
 
+  it("preserves every surviving world pose when deleting the animated root", () => {
+    const { doc } = fixture();
+    const { doc: result, replacementBoneId } = deleteBonePreservingMotion(doc, "root");
+    expect(replacementBoneId).toBeUndefined();
+    expect(result.bones.some((bone) => bone.id === "root")).toBe(false);
+
+    const beforeRest = restBoneWorldPoses(doc);
+    const afterRest = restBoneWorldPoses(result);
+    for (const bone of result.bones) expectPoseEqual(afterRest.get(bone.id), beforeRest.get(bone.id));
+    for (const slot of doc.slots) {
+      expectPoseEqual(
+        slotWorld(result.slots.find((candidate) => candidate.id === slot.id)!, afterRest),
+        slotWorld(slot, beforeRest),
+      );
+    }
+
+    for (const clip of doc.clips) {
+      const resultClip = result.clips.find((candidate) => candidate.id === clip.id)!;
+      for (let frame = 0; frame < clip.duration; frame += 1) {
+        const before = boneFKWorldPoses(doc, clip, frame);
+        const after = boneFKWorldPoses(result, resultClip, frame);
+        for (const bone of result.bones) expectPoseEqual(after.get(bone.id), before.get(bone.id));
+        for (const slot of doc.slots) {
+          expectPoseEqual(
+            slotWorld(result.slots.find((candidate) => candidate.id === slot.id)!, after),
+            slotWorld(slot, before),
+          );
+        }
+      }
+    }
+  });
+
   it("blocks deleting either constrained bone or moving the lower bone in any clip", () => {
     const { doc } = fixture();
     const clip = doc.clips[1]!;

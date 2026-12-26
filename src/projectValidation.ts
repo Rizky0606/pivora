@@ -16,6 +16,7 @@ const MAX_FPS = 240;
 const MAX_ASSET_EDGE = 8_192;
 const MAX_ASSET_PIXELS = 32_000_000;
 const INTERPOLATIONS: Record<string, true> = { linear: true, easeInOut: true, smooth: true, step: true };
+const ROTATION_MODES: Record<string, true> = { shortest: true, continuous: true };
 const PART_ROLES: Record<string, true> = {
   kepala: true, badan: true, lenganAtasKanan: true, lenganBawahKanan: true, tanganKanan: true, tanganKepalanKanan: true,
   lenganAtasKiri: true, lenganBawahKiri: true, tanganKiri: true, tanganKepalanKiri: true, kakiKanan: true, kakiKiri: true, wajah: true,
@@ -270,7 +271,14 @@ function validateAsset(value: unknown, path: string, sourceIds: Set<string>, sou
     if (s.polygon !== undefined) {
       const points = list(s.polygon, `${path}.slice.polygon`);
       if (points.length < 3) invalid(`${path}.slice.polygon`, "polygon harus memiliki sedikitnya tiga titik");
-      points.forEach((point, i) => { const p = row(point, `${path}.slice.polygon[${i}]`); finite(p.x, `${path}.slice.polygon[${i}].x`); finite(p.y, `${path}.slice.polygon[${i}].y`); });
+      points.forEach((point, i) => {
+        const pointPath = `${path}.slice.polygon[${i}]`;
+        const p = row(point, pointPath);
+        const pointX = finite(p.x, `${pointPath}.x`);
+        const pointY = finite(p.y, `${pointPath}.y`);
+        if (pointX < x || pointX > x + rectWidth) invalid(`${pointPath}.x`, "harus berada di dalam persegi irisan");
+        if (pointY < y || pointY > y + rectHeight) invalid(`${pointPath}.y`, "harus berada di dalam persegi irisan");
+      });
     }
   }
 }
@@ -480,6 +488,7 @@ function validateV1(doc: Row): ProjectDoc {
         frames.add(frame);
         finite(key.x, `${keyPath}.x`); finite(key.y, `${keyPath}.y`); finite(key.rotation, `${keyPath}.rotation`);
         if (typeof key.interp !== "string" || !Object.hasOwn(INTERPOLATIONS, key.interp)) invalid(`${keyPath}.interp`, "interpolasi tidak didukung");
+        if (key.rotationMode !== undefined && (typeof key.rotationMode !== "string" || !Object.hasOwn(ROTATION_MODES, key.rotationMode))) invalid(`${keyPath}.rotationMode`, "mode rotasi tidak didukung");
       });
     });
     const slotTrackRows = clip.slotTracks === undefined
@@ -505,6 +514,7 @@ function validateV1(doc: Row): ProjectDoc {
         for (const field of ["x", "y", "rotation", "scaleX", "scaleY", "opacity"]) finite(key[field], `${keyPath}.${field}`);
         if ((key.opacity as number) < 0 || (key.opacity as number) > 1) invalid(`${keyPath}.opacity`, "harus berada pada rentang 0–1");
         if (typeof key.interp !== "string" || !Object.hasOwn(INTERPOLATIONS, key.interp)) invalid(`${keyPath}.interp`, "interpolasi tidak didukung");
+        if (key.rotationMode !== undefined && (typeof key.rotationMode !== "string" || !Object.hasOwn(ROTATION_MODES, key.rotationMode))) invalid(`${keyPath}.rotationMode`, "mode rotasi tidak didukung");
       });
     });
     if (clip.meshTracks !== undefined) {

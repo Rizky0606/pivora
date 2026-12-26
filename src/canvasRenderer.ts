@@ -1,8 +1,41 @@
-import { evaluate, type DrawItem } from "./animationEvaluator";
-import { activeClip, type Asset, type CameraPose, type MeshAttachment, type MeshPoint, type ProjectDoc } from "./model";
-import { applyCameraTransform, cameraAt, DEFAULT_CAMERA } from "./sceneCamera";
+import {
+  effectiveSequenceFrames,
+  effectiveSpriteAssetId,
+  meshWorldBasis,
+  restBoneWorldPoses,
+  sequenceAt,
+  slotWorld,
+  type DrawItem,
+} from "./animationEvaluator";
+import { activeClip, type ArtworkSource, type Asset, type CameraPose, type MeshAttachment, type MeshPoint, type ProjectDoc, type SeqFrame } from "./model";
+import { createRenderScene } from "./renderScene";
+import { applyCameraTransform, DEFAULT_CAMERA } from "./sceneCamera";
 
 export type ImageSource = HTMLImageElement | HTMLCanvasElement;
+
+/** Draw a registered artwork source in the stage's camera/mirror coordinate space. */
+export function drawArtworkReference(
+  ctx: CanvasRenderingContext2D,
+  source: ArtworkSource,
+  image: ImageSource,
+  doc: Pick<ProjectDoc, "width" | "height" | "flipX">,
+  camera: Readonly<CameraPose> | null,
+  opacity: number,
+): void {
+  const width = "naturalWidth" in image ? image.naturalWidth : image.width;
+  const height = "naturalHeight" in image ? image.naturalHeight : image.height;
+  if (width <= 0 || height <= 0 || source.scale <= 0 || opacity <= 0) return;
+
+  ctx.save();
+  if (camera) applyCameraTransform(ctx, doc, camera);
+  if (doc.flipX) {
+    ctx.translate(doc.width, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.globalAlpha = Math.min(1, opacity);
+  ctx.drawImage(image, source.x, source.y, width * source.scale, height * source.scale);
+  ctx.restore();
+}
 
 export interface DrawOptions {
   onionSkin: boolean;
@@ -11,6 +44,8 @@ export interface DrawOptions {
   camera?: Readonly<CameraPose> | null;
   items?: readonly DrawItem[];
   previewCel?: { slotId: string; assetId: string; frameId: string; image: ImageSource };
+  /** Draw an unanimated assembly ghost behind the current scene. */
+  restPoseGhost?: boolean;
 }
 
 function drawMesh(
@@ -61,6 +96,60 @@ function drawMesh(
   }
 }
 
+function drawRestPoseGhost(
+  ctx: CanvasRenderingContext2D,
+  doc: ProjectDoc,
+  frame: number,
+  images: Map<string, ImageSource>,
+  opacity: number,
+): void {
+  if (opacity <= 0) return;
+  const clip = activeClip(doc);
+  const poses = restBoneWorldPoses(doc);
+  const assetById = new Map(doc.assets.map((asset) => [asset.id, asset]));
+  const slots = [...doc.slots].sort((a, b) => a.z - b.z);
+  for (const slot of slots) {
+    if (!slot.visible) continue;
+    let asset: Asset | undefined;
+    let sequenceIndex: number | null = null;
+    let sequenceFrames: SeqFrame[] | null = null;
+    if (slot.attachment.kind === "sequence") {
+      sequenceFrames = effectiveSequenceFrames(clip, slot);
+      const hit = sequenceAt(sequenceFrames ?? [], frame, slot.attachment.loop);
+      if (!hit) continue;
+      asset = assetById.get(hit.assetId);
+      sequenceIndex = hit.index;
+    } else {
+      asset = assetById.get(effectiveSpriteAssetId(clip, slot, frame) ?? slot.attachment.assetId);
+    }
+    if (!asset) continue;
+    const image = images.get(asset.id);
+    if (!image) continue;
+    const world = slotWorld(slot, poses);
+    const exposure = sequenceIndex === null ? undefined : sequenceFrames?.[sequenceIndex];
+    if (slot.attachment.kind === "mesh") {
+      const mesh = slot.attachment.vertices.map((vertex) => {
+        const basis = meshWorldBasis(slot, asset, vertex, poses, poses);
+        return {
+          x: basis.x + basis.xx * vertex.x + basis.yx * vertex.y,
+          y: basis.y + basis.xy * vertex.x + basis.yy * vertex.y,
+        };
+      });
+      drawMesh(ctx, slot.attachment, mesh, image, slot.opacity * opacity);
+    } else {
+      drawItem(ctx, {
+        slot,
+        asset,
+        x: world.x,
+        y: world.y,
+        rotation: world.rotation,
+        sequenceIndex,
+        sequenceFrames,
+      }, asset, image, opacity, exposure?.offsetX ?? 0, exposure?.offsetY ?? 0);
+    }
+  }
+}
+
 function drawItem(
   ctx: CanvasRenderingContext2D,
   item: DrawItem,
@@ -93,44 +182,48 @@ export function drawScene(
   images: Map<string, ImageSource>,
   options: DrawOptions,
 ): void {
-  if (options.background && doc.background) {
+  const scene = createRenderScene(doc, frame, {
+    camera: options.camera,
+    items: options.items,
+    includeBackgroundLayer: options.background,
+  });
+  if (options.background && scene.background) {
     ctx.save();
     ctx.globalAlpha = 1;
-    ctx.fillStyle = doc.background;
-    ctx.fillRect(0, 0, doc.width, doc.height);
+    ctx.fillStyle = scene.background;
+    ctx.fillRect(0, 0, scene.width, scene.height);
     ctx.restore();
   }
-  const layer = options.background ? doc.backgroundLayer : undefined;
-  const backdrop = layer && images.get(layer.assetId);
+  const layer = options.background ? scene.backgroundLayer : undefined;
+  const backdrop = layer && images.get(layer.asset.id);
   if (layer && backdrop && layer.opacity > 0) {
-    const asset = doc.assets.find((item) => item.id === layer.assetId);
-    if (asset) {
-      const scale = layer.fit === "cover" ? Math.max(doc.width / asset.width, doc.height / asset.height)
-        : Math.min(doc.width / asset.width, doc.height / asset.height);
-      const width = layer.fit === "stretch" ? doc.width : asset.width * scale;
-      const height = layer.fit === "stretch" ? doc.height : asset.height * scale;
-      ctx.save();
-      ctx.globalAlpha = layer.opacity;
-      ctx.drawImage(backdrop, (doc.width - width) / 2, (doc.height - height) / 2, width, height);
-      ctx.restore();
-    }
+    const { asset } = layer;
+    const scale = layer.fit === "cover" ? Math.max(scene.width / asset.width, scene.height / asset.height)
+      : Math.min(scene.width / asset.width, scene.height / asset.height);
+    const width = layer.fit === "stretch" ? scene.width : asset.width * scale;
+    const height = layer.fit === "stretch" ? scene.height : asset.height * scale;
+    ctx.save();
+    ctx.globalAlpha = layer.opacity;
+    ctx.drawImage(backdrop, (scene.width - width) / 2, (scene.height - height) / 2, width, height);
+    ctx.restore();
   }
 
-  const camera = options.camera === undefined ? cameraAt(activeClip(doc), frame) : options.camera;
+  const camera = scene.camera;
   const cameraActive = camera && (camera.x !== DEFAULT_CAMERA.x || camera.y !== DEFAULT_CAMERA.y || camera.zoom !== DEFAULT_CAMERA.zoom);
   if (cameraActive) {
     ctx.save();
-    applyCameraTransform(ctx, doc, camera);
+    applyCameraTransform(ctx, scene, camera);
   }
   const assetById = options.onionSkin ? new Map(doc.assets.map((a) => [a.id, a])) : null;
-  const items = options.items ?? evaluate(doc, frame);
-  if (doc.flipX) {
+  const items = scene.items;
+  if (scene.flipX) {
     // Mirror around the stage centre: facing right becomes facing left.
     // Draw order is unchanged, so near limbs stay in front of far limbs.
     ctx.save();
-    ctx.translate(doc.width, 0);
+    ctx.translate(scene.width, 0);
     ctx.scale(-1, 1);
   }
+  if (options.restPoseGhost) drawRestPoseGhost(ctx, doc, frame, images, 0.5);
   for (const item of items) {
     const exposure = item.sequenceIndex === null ? undefined : item.sequenceFrames?.[item.sequenceIndex];
     const offsetX = exposure?.offsetX ?? 0;
@@ -170,7 +263,7 @@ export function drawScene(
       }
     }
   }
-  if (doc.flipX) ctx.restore();
+  if (scene.flipX) ctx.restore();
   if (cameraActive) ctx.restore();
 }
 

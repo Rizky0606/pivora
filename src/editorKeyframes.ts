@@ -19,6 +19,7 @@ export const ensureKey = (draft: ProjectDoc, boneId: string, atFrame: number): K
       y: local.y,
       rotation: local.rotation,
       interp: "smooth",
+      rotationMode: "shortest",
     };
     track.keys.push(existing);
     track.keys.sort((a, b) => a.frame - b.frame);
@@ -46,7 +47,7 @@ export const ensureSlotTransformKey = (
   let existing = track.keys.find((key) => key.frame === atFrame);
   if (!existing) {
     const transform = slotTransformAt(draftClip, slot, atFrame);
-    existing = { id: uid("slot-key"), frame: atFrame, ...transform, interp: "smooth" };
+    existing = { id: uid("slot-key"), frame: atFrame, ...transform, interp: "smooth", rotationMode: "shortest" };
     track.keys.push(existing);
     track.keys.sort((a, b) => a.frame - b.frame);
   }

@@ -27,7 +27,16 @@ function clipboardFixture() {
 
 describe("timeline clipboard", () => {
   it("anchors mixed keys at the earliest frame and preserves sorted offsets, interpolation and slot transforms", () => {
-    const { clip, clipboard } = clipboardFixture();
+    const { clip } = clipboardFixture();
+    clip.tracks[0]!.keys[0]!.rotationMode = "shortest";
+    clip.tracks[0]!.keys[1]!.rotationMode = "continuous";
+    clip.slotTracks![0]!.keys[0]!.rotationMode = "continuous";
+    const clipboard = copyTimelineKeys(
+      clip,
+      [{ boneId: "track", keyId: "bone-b" }, { boneId: "track", keyId: "bone-a" }],
+      [{ slotId: "track", keyId: "slot-a" }],
+    )!;
+    expect(clipboard.keys.map(({ key }) => key.rotationMode)).toEqual(["continuous", "shortest", "continuous"]);
     const slotTransform = { ...clip.slotTracks![0]!.keys[0]! };
     // Copy is a snapshot: changing the source after copying must not affect the paste.
     clip.slotTracks![0]!.keys[0]!.opacity = 1;
@@ -38,13 +47,14 @@ describe("timeline clipboard", () => {
     if (!result.ok) throw new Error(`Unexpected paste failure: ${result.reason}`);
     expect(result.tracks?.[0]?.keys).toEqual([
       ...clip.tracks[0]!.keys,
-      { id: expect.stringMatching(/^pasted-/), frame: 8, x: 1, y: 2, rotation: 30, interp: "easeInOut" },
-      { id: expect.stringMatching(/^pasted-/), frame: 10, x: 5, y: 6, rotation: 60, interp: "linear" },
+      { id: expect.stringMatching(/^pasted-/), frame: 8, x: 1, y: 2, rotation: 30, interp: "easeInOut", rotationMode: "shortest" },
+      { id: expect.stringMatching(/^pasted-/), frame: 10, x: 5, y: 6, rotation: 60, interp: "linear", rotationMode: "continuous" },
     ]);
     expect(result.slotTracks?.[0]?.keys).toEqual([
       { ...slotTransform, opacity: 1 },
       { ...slotTransform, id: expect.stringMatching(/^pasted-/), frame: 11 },
     ]);
+    expect(result.slotTracks?.[0]?.keys[1]?.rotationMode).toBe("continuous");
     const insertedIds = [
       ...result.tracks![0]!.keys.slice(2).map((key) => key.id),
       result.slotTracks![0]!.keys[1]!.id,
@@ -56,6 +66,20 @@ describe("timeline clipboard", () => {
     }
     expect(result.slotKeys).toEqual([{ slotId: "track", keyId: insertedIds[2] }]);
     expect(clip.tracks[0]!.keys.map((key) => key.frame)).toEqual([2, 4]);
+  });
+
+  it("keeps absent rotation modes absent when copying and pasting legacy keys", () => {
+    const { clip } = clipboardFixture();
+    const clipboard = copyTimelineKeys(
+      clip,
+      [{ boneId: "track", keyId: "bone-a" }, { boneId: "track", keyId: "bone-b" }],
+      [{ slotId: "track", keyId: "slot-a" }],
+    )!;
+    let id = 0;
+    const pasted = pasteTimelineKeys(clip, clipboard, 8, () => `legacy-paste-${++id}`);
+    if (!pasted.ok) throw new Error(`Unexpected paste failure: ${pasted.reason}`);
+    expect(pasted.tracks?.[0]?.keys.slice(2).map((key) => key.rotationMode)).toEqual([undefined, undefined]);
+    expect(pasted.slotTracks?.[0]?.keys[1]?.rotationMode).toBeUndefined();
   });
 
   it("rejects the whole paste when a later slot key collides on its track", () => {
@@ -99,10 +123,10 @@ describe("timeline key editing", () => {
     clip.tracks = [
       { boneId: first!.id, keys: [
         { id: "a", frame: 2, x: 1, y: 0, rotation: 0, interp: "linear" },
-        { id: "b", frame: 8, x: 2, y: 0, rotation: 0, interp: "step" },
+        { id: "b", frame: 8, x: 2, y: 0, rotation: 0, interp: "step", rotationMode: "continuous" },
       ] },
       { boneId: second!.id, keys: [
-        { id: "c", frame: 4, x: 3, y: 0, rotation: 0, interp: "easeInOut" },
+        { id: "c", frame: 4, x: 3, y: 0, rotation: 0, interp: "easeInOut", rotationMode: "shortest" },
         { id: "d", frame: 12, x: 4, y: 0, rotation: 0, interp: "smooth" },
       ] },
     ];
@@ -120,7 +144,9 @@ describe("timeline key editing", () => {
       [["c", 7], ["d", 12]],
     ]);
     expect(clip.tracks[0]!.keys[1]!.interp).toBe("step");
+    expect(clip.tracks[0]!.keys[1]!.rotationMode).toBe("continuous");
     expect(clip.tracks[1]!.keys[0]!.x).toBe(3);
+    expect(clip.tracks[1]!.keys[0]!.rotationMode).toBe("shortest");
   });
 
   it("clamps movement to clip bounds and avoids stationary-key collisions", () => {
@@ -156,8 +182,8 @@ describe("timeline key editing", () => {
     const track = {
       slotId,
       keys: [
-        { id: "a", frame: 1, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear" as const },
-        { id: "b", frame: 5, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "step" as const },
+        { id: "a", frame: 1, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "linear" as const, rotationMode: "continuous" as const },
+        { id: "b", frame: 5, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "step" as const, rotationMode: "shortest" as const },
         { id: "c", frame: 6, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, opacity: 1, interp: "smooth" as const },
       ],
     };
@@ -166,6 +192,8 @@ describe("timeline key editing", () => {
     expect(retimeSelectedSlotKeyframes([track], [{ slotId, keyId: "a" }], -10, 10)).toBe(-4);
     expect(track.keys.map((key) => key.frame)).toEqual([0, 5, 6]);
     expect(track.keys[1]!.interp).toBe("step");
+    expect(track.keys[0]!.rotationMode).toBe("continuous");
+    expect(track.keys[1]!.rotationMode).toBe("shortest");
   });
 
   it("creates unambiguous multi-track selection identities", () => {

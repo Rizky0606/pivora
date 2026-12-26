@@ -16,6 +16,7 @@ import {
 } from "./model";
 import { sampleDoc, sideSampleDoc } from "./sampleProjects";
 import { migrateProjectDoc, parseProjectDoc } from "./projectValidation";
+import legacyProjectV0 from "./fixtures/legacy-project-v0.json";
 
 function blank(): ProjectDoc {
   return blankDoc(640, 480, 24, "Karakter");
@@ -198,6 +199,17 @@ describe("project document runtime validation", () => {
     expect(() => parseProjectDoc("{")).toThrow(/teks bukan JSON yang valid/i);
   });
 
+  it.each([
+    ["left", 0, "x", 1.99, /assets\[3\]\.slice\.polygon\[0\]\.x.*persegi irisan/i],
+    ["right", 1, "x", 14.01, /assets\[3\]\.slice\.polygon\[1\]\.x.*persegi irisan/i],
+    ["top", 0, "y", 2.99, /assets\[3\]\.slice\.polygon\[0\]\.y.*persegi irisan/i],
+    ["bottom", 2, "y", 18.01, /assets\[3\]\.slice\.polygon\[2\]\.y.*persegi irisan/i],
+  ] as const)("rejects polygon vertices beyond the %s edge", (_edge, pointIndex, axis, value, error) => {
+    const doc = validRichDoc();
+    doc.assets[3]!.slice!.polygon![pointIndex]![axis] = value;
+    expect(() => parseProjectDoc(doc)).toThrow(error);
+  });
+
   it("round-trips a skinned mesh, deformation track and swap to an image with different dimensions", () => {
     const { doc } = validMeshDoc();
     expect(parseProjectDoc(JSON.stringify(doc))).toEqual(doc);
@@ -219,6 +231,32 @@ describe("project document runtime validation", () => {
     const fixture = validIKDoc();
     change(fixture);
     expect(() => parseProjectDoc(fixture.doc)).toThrow(error);
+  });
+
+  it("round-trips optional rotation modes and keeps legacy omissions absent", () => {
+    const doc = validRichDoc();
+    const boneKeys = doc.clips[0]!.tracks[0]!.keys;
+    boneKeys[0]!.rotationMode = "shortest";
+    boneKeys[1]!.rotationMode = "continuous";
+    const slotKeys = doc.clips[0]!.slotTracks![0]!.keys;
+    slotKeys[0]!.rotationMode = "continuous";
+    slotKeys[1]!.rotationMode = "shortest";
+
+    const serialized = JSON.stringify(doc);
+    expect(parseProjectDoc(serialized)).toEqual(doc);
+    expect(JSON.parse(serialized)).toEqual(doc);
+    expect(doc.clips[0]!.tracks[0]!.keys.map((key) => key.rotationMode)).toEqual(["shortest", "continuous"]);
+    expect(doc.clips[0]!.slotTracks![0]!.keys.map((key) => key.rotationMode)).toEqual(["continuous", "shortest"]);
+  });
+
+  it.each(["legacy", "spin", "", null])("rejects unsupported bone and slot rotation mode %s", (rotationMode) => {
+    const boneDoc = validRichDoc();
+    Object.assign(boneDoc.clips[0]!.tracks[0]!.keys[0]!, { rotationMode });
+    expect(() => parseProjectDoc(boneDoc)).toThrow(/rotationMode.*tidak didukung/i);
+
+    const slotDoc = validRichDoc();
+    Object.assign(slotDoc.clips[0]!.slotTracks![0]!.keys[0]!, { rotationMode });
+    expect(() => parseProjectDoc(slotDoc)).toThrow(/rotationMode.*tidak didukung/i);
   });
 
   it("round-trips optional fractional exposure registration on attachments and clip overrides", () => {
@@ -247,6 +285,38 @@ describe("project document runtime validation", () => {
     const doc = blank();
     doc.bones[0]!.length = 0;
     expect(parseProjectDoc(doc)).toEqual(doc);
+  });
+
+  it("migrates the immutable v0 fixture and retains its rig, artwork, sequence, and animation", () => {
+    const migrated = migrateProjectDoc(legacyProjectV0);
+    expect(migrated).toMatchObject({ schemaVersion: 1, name: "Legacy fixture", width: 64, height: 64 });
+    expect(migrated.assets).toMatchObject([
+      { id: "body", kind: "procedural", proceduralId: "fixture-body", width: 16, height: 20 },
+      { id: "head-a", kind: "procedural", proceduralId: "fixture-head-a", width: 8, height: 8 },
+      { id: "head-b", kind: "procedural", proceduralId: "fixture-head-b", width: 8, height: 8 },
+    ]);
+    expect(migrated.bones).toMatchObject([
+      { id: "root", name: "Root", parentId: null, restX: 32, restY: 52, restRotation: 0, length: 12 },
+      { id: "head", name: "Head", parentId: "root", restX: 0, restY: -18, restRotation: 0, length: 8 },
+    ]);
+    expect(migrated.slots[0]).toMatchObject({ id: "body-slot", boneId: "root", attachment: { kind: "sprite", assetId: "body" } });
+    expect(migrated.slots[1]).toMatchObject({
+      id: "head-slot", boneId: "head",
+      attachment: { kind: "sequence", loop: true, frames: [
+        { id: "head-frame-a", assetId: "head-a", duration: 1 },
+        { id: "head-frame-b", assetId: "head-b", duration: 1 },
+      ] },
+    });
+    expect(migrated.clips[0]?.tracks[0]?.keys.map((key) => key.rotationMode)).toEqual([undefined, undefined]);
+
+    expect(migrated.clips[0]).toMatchObject({
+      id: "idle", name: "Idle", duration: 2, loop: true,
+      tracks: [{ boneId: "head", keys: [
+        { id: "head-key-0", frame: 0, x: 0, y: -18, rotation: -2, interp: "linear" },
+        { id: "head-key-1", frame: 1, x: 0, y: -18, rotation: 2, interp: "linear" },
+      ] }],
+    });
+    expect(legacyProjectV0).toHaveProperty("schemaVersion", 0);
   });
 
   it("returns a schema-v1 document and preserves editor-supported optional omissions", () => {

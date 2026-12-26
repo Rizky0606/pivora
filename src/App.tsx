@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "./platform";
 import { api } from "./api";
-import { CANVAS_PRESETS, activeClip, blankDoc, boneDepths, cloneDoc, uid, type Asset, type Bone, type Clip, type ProjectDoc, type Slot } from "./model";
+import { CANVAS_PRESETS, activeClip, blankDoc, cloneDoc, uid, type Asset, type Bone, type Clip, type ProjectDoc, type Slot } from "./model";
 import { effectiveSequenceFrames, slotTransformAt } from "./animationEvaluator";
 import type { ImageSource } from "./canvasRenderer";
 import { ensurePresetClips, refreshSampleArtwork, refreshSampleAssets, refreshSampleGaits, sampleDoc, sideSampleDoc } from "./sampleProjects";
@@ -10,7 +10,7 @@ import { makeProceduralCanvas } from "./sampleArtwork";
 import { isFantasyArtwork, makeFantasyCanvas } from "./fantasyArtwork";
 import { AssetPromptDialog } from "./AssetPromptDialog";
 import { SliceStudio } from "./SliceStudio";
-import { readImageFileDimensions, validateImageDimensions } from "./imageLimits";
+import { decodeImageBlob } from "./imageLimits";
 import { deleteBonePreservingMotion, reparentBonePreservingMotion } from "./riggingOperations";
 import { parseProjectDoc } from "./projectValidation";
 import { blobKeysInSerializedDoc, pruneUnusedGeneratedCels, recordHistorySnapshot, retainedBlobKeys } from "./assetHistory";
@@ -44,20 +44,8 @@ const SIDE_SAMPLE_PROJECT_ID = "karakter-contoh-samping";
 const SIDE_SAMPLE_PROJECT_NAME = "Karakter Contoh — Tampak Samping";
 
 async function imageDimensions(file: File): Promise<{ width: number; height: number }> {
-  await readImageFileDimensions(file);
-  const url = URL.createObjectURL(file);
-  try {
-    const decoded = await new Promise<{ width: number; height: number }>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
-      img.onerror = () => reject(new Error(`Gambar ${file.name} tidak bisa dibaca.`));
-      img.src = url;
-    });
-    validateImageDimensions(decoded);
-    return decoded;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  const image = await decodeImageBlob(file, `Gambar ${file.name} tidak bisa dibaca.`);
+  return { width: image.naturalWidth, height: image.naturalHeight };
 }
 
 export function App() {
@@ -1305,8 +1293,94 @@ export function App() {
 
   if (!doc || !clip) return null;
 
-  const depths = boneDepths(doc);
   const slotsByZDesc = [...doc.slots].sort((a, b) => b.z - a.z);
+  const bonesById = new Map(doc.bones.map((bone) => [bone.id, bone]));
+  const childBones = new Map<string, Bone[]>();
+  for (const bone of doc.bones) {
+    if (!bone.parentId) continue;
+    const children = childBones.get(bone.parentId) ?? [];
+    children.push(bone);
+    childBones.set(bone.parentId, children);
+  }
+  const slotsByBone = new Map<string, Slot[]>();
+  const standaloneSlots: Slot[] = [];
+  for (const slot of doc.slots) {
+    if (slot.boneId && bonesById.has(slot.boneId)) {
+      const slots = slotsByBone.get(slot.boneId) ?? [];
+      slots.push(slot);
+      slotsByBone.set(slot.boneId, slots);
+    } else {
+      standaloneSlots.push(slot);
+    }
+  }
+  const visitedBones = new Set<string>();
+  const renderAssemblyBone = (bone: Bone, ancestors: ReadonlySet<string> = new Set()): ReactNode => {
+    if (ancestors.has(bone.id) || visitedBones.has(bone.id)) return null;
+    visitedBones.add(bone.id);
+    const branch = new Set(ancestors);
+    branch.add(bone.id);
+    const isSelected = selection?.type === "bone" && selection.id === bone.id;
+    const keyCount = clip.tracks.find((track) => track.boneId === bone.id)?.keys.length ?? 0;
+    return (
+      <li key={bone.id} className="min-w-0">
+        <button
+          type="button"
+          aria-label={`Pilih bone ${bone.name}`}
+          aria-current={isSelected ? "true" : undefined}
+          onClick={() => {
+            setSelection({ type: "bone", id: bone.id });
+            setMobilePanel("inspector");
+            setDesktopPanel("inspector");
+          }}
+          className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left ${
+            isSelected ? "border-[var(--teal)] bg-[var(--surface-2)]" : "border-transparent bg-[var(--surface-2)]/60"
+          }`}
+        >
+          <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--teal)]" />
+          <span className="min-w-0 flex-1 truncate text-sm">{bone.name}</span>
+          {keyCount > 0 && <span className="text-[11px] text-[var(--accent)]">{keyCount} key</span>}
+        </button>
+        {(slotsByBone.get(bone.id)?.length ?? 0) > 0 && (
+          <ul aria-label={`Slot pada bone ${bone.name}`} className="ml-3 mt-1 flex flex-col gap-1 border-l border-[var(--border)] pl-2">
+            {slotsByBone.get(bone.id)?.map((slot) => {
+              const selected = selection?.type === "slot" && selection.id === slot.id;
+              return (
+                <li key={slot.id}>
+                  <button
+                    type="button"
+                    aria-label={`Pilih slot dari pohon ${slot.name}`}
+                    aria-current={selected ? "true" : undefined}
+                    onClick={() => {
+                      setSelection({ type: "slot", id: slot.id });
+                      setMobilePanel("inspector");
+                      setDesktopPanel("inspector");
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left ${
+                      selected ? "border-[var(--accent)] bg-[var(--surface-2)]" : "border-transparent bg-[var(--surface-2)]/60"
+                    }`}
+                  >
+                    <span className="text-[var(--dim)]" aria-hidden="true">↳</span>
+                    <span className="min-w-0 flex-1 truncate text-sm">{slot.name}</span>
+                    <span className="text-[10px] text-[var(--dim)]">slot</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {(childBones.get(bone.id)?.length ?? 0) > 0 && (
+          <ul aria-label={`Bone anak dari ${bone.name}`} className="ml-3 mt-1 flex flex-col gap-1 border-l border-[var(--border)] pl-2">
+            {childBones.get(bone.id)?.map((child) => renderAssemblyBone(child, branch))}
+          </ul>
+        )}
+      </li>
+    );
+  };
+  const assemblyRoots = doc.bones.filter((bone) => !bone.parentId || !bonesById.has(bone.parentId));
+  const assemblyTree = [
+    ...assemblyRoots.map((bone) => renderAssemblyBone(bone)),
+    ...doc.bones.filter((bone) => !visitedBones.has(bone.id)).map((bone) => renderAssemblyBone(bone)),
+  ];
   const saveLabel =
     saveState === "saving"
       ? "Menyimpan…"
@@ -1737,7 +1811,7 @@ export function App() {
             </button>
           </section>
 
-          <section className="flex flex-col gap-1.5">
+          <section role="region" aria-label="Urutan layer global" className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between">
               <SectionTitle>Slot / Layer ({doc.slots.length})</SectionTitle>
               <span className="text-[11px] text-[var(--dim)]">atas = paling depan</span>
@@ -1830,42 +1904,50 @@ export function App() {
             })}
           </section>
 
-          <section className="flex flex-col gap-1.5">
+          <section role="region" aria-label="Pohon perakitan" className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between">
-              <SectionTitle>Bone ({doc.bones.length})</SectionTitle>
+              <SectionTitle>Pohon perakitan ({doc.bones.length} bone, {doc.slots.length} slot)</SectionTitle>
               <ToolButton label="Tambah bone" onClick={addBone}>
                 <Icon d={ICONS.plus} /> Bone
               </ToolButton>
             </div>
-            {doc.bones.map((bone) => {
-              const isSelected = selection?.type === "bone" && selection.id === bone.id;
-              const keyCount =
-                clip.tracks.find((t) => t.boneId === bone.id)?.keys.length ?? 0;
-              return (
-                <button
-                  key={bone.id}
-                  type="button"
-                  aria-label={`Pilih bone ${bone.name}`}
-                  onClick={() => {
-                    setSelection({ type: "bone", id: bone.id });
-                    setMobilePanel("inspector");
-                    setDesktopPanel("inspector");
-                  }}
-                  className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left ${
-                    isSelected
-                      ? "border-[var(--teal)] bg-[var(--surface-2)]"
-                      : "border-transparent bg-[var(--surface-2)]/60"
-                  }`}
-                  style={{ marginLeft: `${(depths.get(bone.id) ?? 0) * 14}px` }}
-                >
-                  <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--teal)]" />
-                  <span className="min-w-0 flex-1 truncate text-sm">{bone.name}</span>
-                  {keyCount > 0 && (
-                    <span className="text-[11px] text-[var(--accent)]">{keyCount} key</span>
-                  )}
-                </button>
-              );
-            })}
+            <p className="text-[11px] text-[var(--dim)]">Slot terpasang ditampilkan di bawah bone-nya; susunan depan-belakang diatur terpisah pada Slot / Layer.</p>
+            <ul aria-label="Hierarki bone dan slot" className="flex flex-col gap-1">
+              {assemblyTree}
+            </ul>
+            <div className="border-t border-[var(--border)] pt-2">
+              <p className="mb-1 text-[11px] font-semibold text-[var(--dim)]">Berdiri sendiri ({standaloneSlots.length})</p>
+              {standaloneSlots.length > 0 ? (
+                <ul aria-label="Slot berdiri sendiri" className="flex flex-col gap-1">
+                  {standaloneSlots.map((slot) => {
+                    const selected = selection?.type === "slot" && selection.id === slot.id;
+                    return (
+                      <li key={slot.id}>
+                        <button
+                          type="button"
+                          aria-label={`Pilih slot dari pohon ${slot.name}`}
+                          aria-current={selected ? "true" : undefined}
+                          onClick={() => {
+                            setSelection({ type: "slot", id: slot.id });
+                            setMobilePanel("inspector");
+                            setDesktopPanel("inspector");
+                          }}
+                          className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left ${
+                            selected ? "border-[var(--accent)] bg-[var(--surface-2)]" : "border-transparent bg-[var(--surface-2)]/60"
+                          }`}
+                        >
+                          <span className="text-[var(--dim)]" aria-hidden="true">↳</span>
+                          <span className="min-w-0 flex-1 truncate text-sm">{slot.name}</span>
+                          <span className="text-[10px] text-[var(--dim)]">slot</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="text-xs text-[var(--dim)]">Tidak ada slot berdiri sendiri.</p>
+              )}
+            </div>
             <p className="text-[11px] leading-relaxed text-[var(--dim)]">
               Mode Rig mengubah rest pose. Mode Pose: drag bone di kanvas untuk
               membuat keyframe di frame aktif. Alat IK: pilih bone bawah, lalu seret

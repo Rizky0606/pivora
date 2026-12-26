@@ -13,7 +13,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { loadAssistedSegmenter, type AssistedCut, type AssistedSegmenter } from "./assistedSegmentation";
-import { readImageFileDimensions, validateImageDimensions } from "./imageLimits";
+import { decodeImageBlob, decodeImageUrl, validateImageDimensions } from "./imageLimits";
 import {
   ALL_PRESET_CLIPS,
   BONE_ROLE_LABELS,
@@ -118,14 +118,6 @@ const SIDE_ESSENTIAL: PartRole[] = [
 ];
 
 
-function loadImage(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Gambar gagal dimuat dari penyimpanan."));
-    img.src = url;
-  });
-}
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -337,7 +329,7 @@ export function SliceStudio(props: SliceStudioProps) {
     const url = assetUrls[sourceAsset.blobKey];
     if (!url || sourceImg?.key === sourceKey) return;
     let cancelled = false;
-    loadImage(url)
+    decodeImageUrl(url, "Gambar sumber gagal dimuat.")
       .then((img) => {
         if (!cancelled) setSourceImg({ key: sourceKey, img });
       })
@@ -428,7 +420,7 @@ export function SliceStudio(props: SliceStudioProps) {
     const url = assetUrls[repairAsset.blobKey];
     if (!url) return;
     let cancelled = false;
-    loadImage(url)
+    decodeImageUrl(url, "Gambar bagian gagal dimuat untuk diperbaiki.")
       .then((img) => {
         if (cancelled || paintingRef.current) return;
         const canvas = document.createElement("canvas");
@@ -736,10 +728,7 @@ export function SliceStudio(props: SliceStudioProps) {
     }
     setBusy(`Mengimpor ${file.name}…`);
     try {
-      await readImageFileDimensions(file);
-      const url = URL.createObjectURL(file);
-      const img = await loadImage(url).finally(() => URL.revokeObjectURL(url));
-      validateImageDimensions({ width: img.naturalWidth, height: img.naturalHeight });
+      const img = await decodeImageBlob(file, `Gambar ${file.name} tidak bisa dibaca.`);
       const res = await props.uploadAsset(file.name, file, file.type);
       adoptSource(
         file.name.replace(/\.[^.]+$/, ""),

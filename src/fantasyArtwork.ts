@@ -1,3 +1,4 @@
+import { decodeImageUrl } from "./imageLimits";
 import { PROCEDURAL_SIZES } from "./sampleArtwork";
 
 const PREFIX = "fantasy-";
@@ -13,12 +14,10 @@ export const artworkPart = (id: string) => isFantasyArtwork(id) ? id.slice(PREFI
 
 let pendingSheet: Promise<HTMLImageElement> | undefined;
 function loadSheet(): Promise<HTMLImageElement> {
-  return pendingSheet ??= (async () => {
-    const image = new Image();
-    image.src = `${import.meta.env.BASE_URL}pivora-fantasy-sheet.png`;
-    await image.decode();
-    return image;
-  })().catch((error: unknown) => {
+  return pendingSheet ??= decodeImageUrl(
+    `${import.meta.env.BASE_URL}pivora-fantasy-sheet.png`,
+    "Gambar sheet fantasi bawaan gagal dimuat.",
+  ).catch((error: unknown) => {
     pendingSheet = undefined;
     throw error;
   });

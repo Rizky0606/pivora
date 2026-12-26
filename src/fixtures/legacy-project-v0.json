@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 0,
+  "name": "Legacy fixture",
+  "width": 64,
+  "height": 64,
+  "fps": 24,
+  "background": null,
+  "assets": [
+    { "id": "body", "name": "Body", "kind": "procedural", "proceduralId": "fixture-body", "width": 16, "height": 20 },
+    { "id": "head-a", "name": "Head A", "kind": "procedural", "proceduralId": "fixture-head-a", "width": 8, "height": 8 },
+    { "id": "head-b", "name": "Head B", "kind": "procedural", "proceduralId": "fixture-head-b", "width": 8, "height": 8 }
+  ],
+  "bones": [
+    { "id": "root", "name": "Root", "parentId": null, "restX": 32, "restY": 52, "restRotation": 0, "length": 12 },
+    { "id": "head", "name": "Head", "parentId": "root", "restX": 0, "restY": -18, "restRotation": 0, "length": 8 }
+  ],
+  "slots": [
+    { "id": "body-slot", "name": "Body", "boneId": "root", "visible": true, "locked": false, "z": 0, "x": 0, "y": 0, "rotation": 0, "scaleX": 1, "scaleY": 1, "opacity": 1, "pivotX": 0.5, "pivotY": 0.5, "attachment": { "kind": "sprite", "assetId": "body" } },
+    { "id": "head-slot", "name": "Head", "boneId": "head", "visible": true, "locked": false, "z": 1, "x": 0, "y": 0, "rotation": 0, "scaleX": 1, "scaleY": 1, "opacity": 1, "pivotX": 0.5, "pivotY": 0.5, "attachment": { "kind": "sequence", "loop": true, "frames": [ { "id": "head-frame-a", "assetId": "head-a", "duration": 1 }, { "id": "head-frame-b", "assetId": "head-b", "duration": 1 } ] } }
+  ],
+  "clips": [
+    { "id": "idle", "name": "Idle", "duration": 2, "loop": true, "tracks": [ { "boneId": "head", "keys": [ { "id": "head-key-0", "frame": 0, "x": 0, "y": -18, "rotation": -2, "interp": "linear" }, { "id": "head-key-1", "frame": 1, "x": 0, "y": -18, "rotation": 2, "interp": "linear" } ] } ], "markers": [] }
+  ],
+  "activeClipId": "idle"
+}

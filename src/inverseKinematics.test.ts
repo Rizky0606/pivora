@@ -160,6 +160,12 @@ describe("two-bone inverse kinematics", () => {
     expect(updated).not.toBeNull();
     expect(clip.tracks).toHaveLength(0);
     const updatedClip = updated!.clips.find((candidate) => candidate.id === clip.id)!;
+    expect(updatedClip.tracks.every((track) => track.keys[0]!.rotationMode === "shortest")).toBe(true);
+    updatedClip.tracks[0]!.keys[0]!.rotationMode = "continuous";
+    updatedClip.tracks[1]!.keys[0]!.rotationMode = "continuous";
+    const updatedExisting = applyTwoBoneIKPose(updated!, clip.id, 3, lower.id, { x: 49, y: 52 });
+    const existingModes = updatedExisting!.clips.find((candidate) => candidate.id === clip.id)!.tracks.map((track) => track.keys[0]!.rotationMode);
+    expect(existingModes).toEqual(["continuous", "continuous"]);
     const stableIds = applyTwoBoneIKPose(doc, clip.id, 3, lower.id, { x: 49, y: 52 }, {
       upper: "stable-upper-key",
       lower: "stable-lower-key",

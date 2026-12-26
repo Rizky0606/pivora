@@ -254,6 +254,21 @@ export function SlotInspector({
                 <option value="step">Step</option>
               </select>
             </label>
+            <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+              <span>Spin segmen</span>
+              <select aria-label="Mode spin key transform slot" value={keyAtFrame.rotationMode ?? "legacy"} onChange={(e) => {
+                const mode = e.target.value as "legacy" | "shortest" | "continuous";
+                updateDoc((draft) => {
+                  const key = ensureTransformKey(draft, slot.id, frame);
+                  if (mode === "legacy") delete key.rotationMode;
+                  else key.rotationMode = mode;
+                });
+              }} className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 text-sm text-[var(--text)]">
+                <option value="legacy">Legacy</option>
+                <option value="shortest">Shortest</option>
+                <option value="continuous">Continuous</option>
+              </select>
+            </label>
           </div>
         )}
       </div>
@@ -1018,6 +1033,28 @@ export function BoneInspector({
               <option value="easeInOut">Ease in-out (berhenti di tiap key)</option>
               <option value="linear">Linear</option>
               <option value="step">Step (tahan, lalu lompat)</option>
+            </select>
+          </label>
+        )}
+        {keyAtFrame && (
+          <label className="mt-2 flex flex-col gap-1 text-xs text-[var(--dim)]">
+            <span>Spin segmen rotasi</span>
+            <select
+              aria-label="Mode spin keyframe bone"
+              value={keyAtFrame.rotationMode ?? "legacy"}
+              onChange={(e) => {
+                const mode = e.target.value as "legacy" | "shortest" | "continuous";
+                updateDoc((draft) => {
+                  const key = ensureKey(draft, bone.id, frame);
+                  if (mode === "legacy") delete key.rotationMode;
+                  else key.rotationMode = mode;
+                });
+              }}
+              className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-2 text-sm text-[var(--text)]"
+            >
+              <option value="legacy">Legacy (lama)</option>
+              <option value="shortest">Shortest</option>
+              <option value="continuous">Continuous</option>
             </select>
           </label>
         )}
